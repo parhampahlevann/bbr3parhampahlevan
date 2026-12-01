@@ -1,30 +1,22 @@
 #!/bin/bash
 # =========================================================================
-# RTT (ReverseTlsTunnel) Installer - v5.2 (IPv6 + Manual Port + Bugfixes)
+# RTT (ReverseTlsTunnel) Installer - v5.3 (IPv6 + Manual Port + Bugfixes)
 # =========================================================================
 # Goal: a fast, light and stable Iran <-> Kharej tunnel without random drops.
 #
+#  v5.3 fixes
+#   * Manual-port install leaked IFS=',' into every function called after
+#     the port loop. That broke "for i in $(seq ...)" waits in verify,
+#     ssh-port loops, and made set_exec_option write ExecStart with commas
+#     (corrupt unit) during the IPv6/connection-age fallbacks.
+#   * Duplicate ports in the manual list (e.g. 443,443) are skipped.
+#   * Enabling IPv6 from the menu is now persisted across reboots.
+#   * Multiport refuses to install when sshd listens on 443 (would lock you out).
+#   * Load-balancer Start/Stop added to the menu (functions existed, no entry).
+#
 #  v5.2 changes
-#   * Added IPv6 tunnel support across Install (Default & Advanced),
-#     Load-balancer, Change IRAN IP, Diagnostics, Watchdog, and ip6tables
-#     MSS clamping (MSS=1220 for IPv6, MSS=1340 for IPv4).
-#   * Added Manual Port Forwarding (non-multiport) mode inside the tunnel
-#     install menus: supports single port (2087), multiple ports
-#     (443,2087,8443), or mapped ports on Kharej (iran_port:local_port,
-#     e.g. 8443:2087). Each manual port runs as rtt-port-<port>.service.
-#   * Fixed connection & script bugs:
-#       - IPv6 & hostname link counting in verify/diagnose/watchdog via
-#         canonical IPv6 matching on the exact Peer column of ss.
-#       - Multi-port & systemd-socket (Ubuntu 22.10+) SSH port detection
-#         and safe range calculation excluding ALL SSH ports.
-#       - Binary backup/restore and graceful stop in install_rtt() to avoid
-#         corrupt binaries or "Text file busy" failures.
-#       - Auto-detection of --ipv6 flag and automatic IPv6 bracket fallback
-#         if an RTT build expects [IPv6] vs raw IPv6.
-#       - Persist tcp_bbr in modules-load.d on BOTH Iran and Kharej, plus
-#         net.ipv6.bindv6only = 0 for reliable dual-stack binding.
-#       - Diagnose counts connections by service PID (not hardcoded :443).
-#       - NAT cleanup prompt only triggers for multiport ranges.
+#   * IPv6 tunnel support, Manual Port Forwarding (rtt-port-<port>.service),
+#     IPv6 MSS clamp (1220), binary backup/restore, --ipv6 auto-detection.
 # =========================================================================
 
 #colors
@@ -51,6 +43,7 @@ STATE_DIR="/var/lib/rtt-watchdog"
 BACKUP_DIR="$STATE_DIR/backup"
 MANUAL_DIR="/run/rtt-watchdog"          # "stopped on purpose" markers (cleared at boot)
 SYSCTL_FILE="/etc/sysctl.d/99-rtt-tunnel-tuning.conf"
+IPV6_SYSCTL_FILE="/etc/sysctl.d/99-zz-rtt-ipv6.conf"   # sorts after 99-sysctl.conf
 MODULES_FILE="/etc/modules-load.d/rtt-tunnel.conf"
 CT_MAX_PATH="/proc/sys/net/netfilter/nf_conntrack_max"
 MSS_CLAMP_SCRIPT="/usr/local/sbin/rtt-mss-clamp.sh"
@@ -414,6 +407,24 @@ ssh_ports() {
     } | grep -E '^[0-9]+$' | sort -un
 }
 
+# SSH ports >= 23 (the ones a multiport range could swallow)
+ssh_conflict_ports() {
+    local p
+    for p in $(ssh_ports); do
+        [ "$p" -ge 23 ] && echo "$p"
+    done
+    return 0
+}
+
+# Multiport always needs 443 for the tunnel itself; if sshd is on 443 no safe range exists
+abort_if_ssh_on_443() {
+    if [[ " $* " == *" 443 "* ]]; then
+        echo -e "${red}sshd listens on port 443. Multiport needs 443 for the tunnel and would cut your SSH access.${rest}"
+        echo -e "${yellow}Move SSH to another port, or use Manual Port Forwarding (menu 1 -> mode 2) instead.${rest}"
+        exit 1
+    fi
+}
+
 # Computes the largest safe range inside 23-65535 containing 443 that excludes ALL ssh ports
 compute_safe_lport_range() {
     local low=23 high=65535 p
@@ -430,11 +441,11 @@ compute_safe_lport_range() {
 
 choose_lport_range() {
     LPORT_RANGE="23-65535"
-    local p conflict=() in sug
-    for p in $(ssh_ports); do
-        [ "$p" -ge 23 ] && conflict+=("$p")
-    done
+    local in sug
+    local -a conflict=()
+    mapfile -t conflict < <(ssh_conflict_ports)
     [ ${#conflict[@]} -eq 0 ] && return 0
+    abort_if_ssh_on_443 "${conflict[@]}"
 
     sug=$(compute_safe_lport_range "${conflict[@]}")
     echo -e "${red}WARNING: sshd listens on port(s): ${conflict[*]} - inside the forwarded range 23-65535.${rest}"
@@ -455,6 +466,8 @@ check_port_free() {   # <port>
     local port="$1" who
     who=$(ss -tlnp 2>/dev/null | awk -v p="$port" '$4 ~ ("[:.]" p "$")' | grep -oE '"[^"]+"' | head -n1)
     [ -n "$who" ] || return 0
+    # an existing RTT service on this port is replaced anyway
+    [ "$who" == '"RTT"' ] && return 0
     echo -e "${yellow}Port $port is already in use by ${who}.${rest}"
     echo "Nothing else may listen on port $port on this Iran server."
     confirm "Continue anyway?" || { echo "Aborted."; exit 1; }
@@ -480,7 +493,7 @@ s.close()
 ' "$raw_ip" "$port" 2>/dev/null
         return $?
     fi
-    timeout 5 bash -c "exec 3<>/dev/tcp/$raw_ip/$port" 2>/dev/null
+    timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$raw_ip" "$port" 2>/dev/null
 }
 
 check_iran_reachable() {   # <ip> <port>
@@ -502,8 +515,9 @@ check_ipv6_ready() {
     dis=$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)
     if [ "$dis" == "1" ]; then
         echo -e "${red}WARNING: IPv6 is currently disabled in sysctl (net.ipv6.conf.all.disable_ipv6 = 1).${rest}"
-        if confirm "Enable IPv6 in sysctl now?"; then
+        if confirm "Enable IPv6 in sysctl now (persistent across reboots)?"; then
             $SUDO sysctl -w net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 >/dev/null 2>&1
+            printf 'net.ipv6.conf.all.disable_ipv6 = 0\nnet.ipv6.conf.default.disable_ipv6 = 0\n' > "$IPV6_SYSCTL_FILE"
         fi
     fi
     addrs=$(server_ipv6_addrs | tr '\n' ' ')
@@ -668,7 +682,7 @@ net.ipv6.bindv6only = 0"
     fi
 
     cat <<EOF > "$SYSCTL_FILE"
-# RTT tunnel stability profile (v5.2) - generated by the RTT installer
+# RTT tunnel stability profile (v5.3) - generated by the RTT installer
 
 # Congestion control
 net.core.default_qdisc = $qdisc
@@ -753,6 +767,7 @@ restart_all_rtt_services() {
     while read -r svc; do
         [ -n "$svc" ] || continue
         [ -f "$MANUAL_DIR/$svc.manual_stop" ] && continue
+        systemctl is-enabled --quiet "$svc" 2>/dev/null || continue
         $SUDO systemctl restart "$svc" 2>/dev/null
     done < <(list_rtt_services)
 }
@@ -788,46 +803,6 @@ install_rtt() {
             echo -e "${yellow}Restored previous working RTT binary.${rest}"
         fi
         rc=1
-    fi
-
-    restart_all_rtt_services
-    return $rc
-}
-
-install_rtt_custom() {
-    local version arch URL OUT_FILE rc=0 had_bak=0
-    read -r -p "Please enter your custom version (e.g. 7.1): " version
-    if ! [[ "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
-        echo -e "${red}Invalid version.${rest}"
-        return 1
-    fi
-    case "$(uname -m)" in
-        x86_64) arch="amd64" ;;
-        aarch64|arm64) arch="arm64" ;;
-        *) echo "Unsupported architecture: $(uname -m)"; return 1 ;;
-    esac
-    URL="https://github.com/radkesvat/ReverseTlsTunnel/releases/download/V${version}/v${version}_linux_${arch}.zip"
-    OUT_FILE="v${version}_linux_${arch}.zip"
-
-    cd "$INSTALL_DIR" || { echo "Cannot cd to $INSTALL_DIR"; return 1; }
-    stop_all_rtt_services
-    [ -s "$INSTALL_DIR/RTT" ] && cp -p "$INSTALL_DIR/RTT" "$INSTALL_DIR/RTT.bak" 2>/dev/null && had_bak=1
-
-    if ! wget --timeout=20 --tries=3 "$URL" -O "$OUT_FILE"; then
-        echo -e "${red}Failed to download RTT version $version.${rest}"
-        rc=1
-    elif ! unzip -o "$OUT_FILE"; then
-        echo -e "${red}Failed to unzip $OUT_FILE.${rest}"
-        rc=1
-    fi
-    rm -f "$OUT_FILE"
-
-    if [ -s "$INSTALL_DIR/RTT" ]; then
-        chmod +x "$INSTALL_DIR/RTT"
-        rm -f "$INSTALL_DIR/RTT.bak"
-    elif [ "$had_bak" -eq 1 ] && [ -s "$INSTALL_DIR/RTT.bak" ]; then
-        mv -f "$INSTALL_DIR/RTT.bak" "$INSTALL_DIR/RTT"
-        chmod +x "$INSTALL_DIR/RTT"
     fi
 
     restart_all_rtt_services
@@ -912,6 +887,19 @@ prompt_iran_ip() {   # <proto: 4|6>  -> $REPLY_VALUE (brackets stripped)
     REPLY_VALUE=$(strip_brackets "$REPLY_VALUE")
 }
 
+# fake-upload prompt -> $NOISE_FLAG
+prompt_noise() {
+    local use_fake ratio
+    NOISE_FLAG=""
+    read -r -p "Do you want to use fake upload? (yes/no): " use_fake
+    if [ "$use_fake" == "yes" ]; then
+        prompt_valid "Enter upload-to-download ratio (e.g. 5 for 5:1): " v_posint "Enter a whole number >= 1."
+        ratio="$REPLY_VALUE"
+        [ "$ratio" -gt 1 ] && NOISE_FLAG=" --noise:$((ratio - 1))"
+    fi
+    return 0
+}
+
 # -------------------------------------------------- systemd unit & verify
 write_unit() {
     cat <<EOL > "$UNIT_DIR/$1"
@@ -935,9 +923,28 @@ WantedBy=multi-user.target
 EOL
 }
 
+# wait_links <svc> <ip> <port> <tries>  : true once the Kharej side has a live link
+wait_links() {
+    local svc="$1" ip="$2" port="$3" tries="$4" i pid
+    for ((i = 0; i < tries; i++)); do
+        pid=$(service_pid "$svc")
+        [ "$(count_links "$pid" "$ip" "$port")" -gt 0 ] && return 0
+        sleep 2
+    done
+    return 1
+}
+
+ipv6_format_error_in_logs() {   # <svc> <ip as written in unit>
+    local raw_ip
+    raw_ip=$(strip_brackets "$2")
+    v_ipv6 "$raw_ip" || return 1
+    [[ "$2" == \[*\] ]] && return 1
+    journalctl -u "$1" -n 20 --no-pager 2>/dev/null | grep -qiE 'too many colons|missing port'
+}
+
 # verify_after_install <unit> <1=Iran|2=Kharej>
 verify_after_install() {
-    local svc="$1" role="$2" pid i ip port raw_ip logs
+    local svc="$1" role="$2" pid i ip port raw_ip
     echo -e "${cyan}===> Checking that $svc stays up...${rest}"
 
     if ! service_stable "$svc"; then
@@ -951,12 +958,11 @@ verify_after_install() {
             $SUDO systemctl restart "$svc"
         fi
 
-        # Fallback 2: toggle IPv6 brackets on --iran-ip if Go reports "too many colons"
+        # Fallback 2: bracket the IPv6 --iran-ip if Go reports "too many colons"
         if ! service_stable "$svc" && [ "$role" == "2" ]; then
             ip=$(exec_arg "$svc" --iran-ip)
             raw_ip=$(strip_brackets "$ip")
-            logs=$(journalctl -u "$svc" -n 20 --no-pager 2>/dev/null)
-            if v_ipv6 "$raw_ip" && [[ "$ip" != \[*\] ]] && echo "$logs" | grep -qiE 'too many colons|missing port'; then
+            if ipv6_format_error_in_logs "$svc" "$ip"; then
                 echo -e "${yellow}Retrying with bracketed IPv6 --iran-ip:[$raw_ip]...${rest}"
                 set_exec_option "$svc" --iran-ip "[$raw_ip]" set
                 $SUDO systemctl daemon-reload
@@ -991,46 +997,35 @@ verify_after_install() {
             echo -e "${yellow}$svc is running but is NOT listening yet.${rest}"
             echo -e "${yellow}Give it a few more seconds, then check: journalctl -u $svc -n 50${rest}"
         fi
-    else
-        ip=$(exec_arg "$svc" --iran-ip)
-        raw_ip=$(strip_brackets "$ip")
-        port=$(exec_arg "$svc" --iran-port)
-        port=${port:-443}
-        for i in $(seq 1 15); do
-            pid=$(service_pid "$svc")
-            [ "$(count_links "$pid" "$raw_ip" "$port")" -gt 0 ] && break
-            sleep 2
-        done
-        pid=$(service_pid "$svc")
-        if [ "$(count_links "$pid" "$raw_ip" "$port")" -gt 0 ]; then
-            echo -e "${green}$svc is UP: live connection to ${raw_ip}:${port}.${rest}"
-        else
-            # Check if logs indicate bracket format issue even when process stayed alive
-            logs=$(journalctl -u "$svc" -n 20 --no-pager 2>/dev/null)
-            if v_ipv6 "$raw_ip" && [[ "$ip" != \[*\] ]] && echo "$logs" | grep -qiE 'too many colons|missing port'; then
-                echo -e "${yellow}Detected IPv6 address formatting issue in logs - retrying with [${raw_ip}]...${rest}"
-                set_exec_option "$svc" --iran-ip "[$raw_ip]" set
-                $SUDO systemctl daemon-reload
-                $SUDO systemctl restart "$svc"
-                for i in $(seq 1 10); do
-                    pid=$(service_pid "$svc")
-                    [ "$(count_links "$pid" "$raw_ip" "$port")" -gt 0 ] && break
-                    sleep 2
-                done
-                pid=$(service_pid "$svc")
-                if [ "$(count_links "$pid" "$raw_ip" "$port")" -gt 0 ]; then
-                    echo -e "${green}$svc is UP: live IPv6 connection to [${raw_ip}]:${port}.${rest}"
-                    return 0
-                fi
-            fi
-            echo -e "${yellow}No live connection to ${raw_ip}:${port} yet. Most common causes:${rest}"
-            echo -e "${yellow}  1) the Iran side is not installed/started yet, or its firewall blocks port $port${rest}"
-            echo -e "${yellow}  2) password or SNI differ between the two servers${rest}"
-            echo -e "${yellow}  3) IPv6 routing between Iran and Kharej is blocked or not configured${rest}"
-            echo -e "${yellow}  4) the SNI domain cannot be resolved (menu 9 shows it)${rest}"
-            echo -e "${yellow}Logs: journalctl -u $svc -n 50${rest}"
+        return 0
+    fi
+
+    ip=$(exec_arg "$svc" --iran-ip)
+    raw_ip=$(strip_brackets "$ip")
+    port=$(exec_arg "$svc" --iran-port)
+    port=${port:-443}
+    if wait_links "$svc" "$raw_ip" "$port" 15; then
+        echo -e "${green}$svc is UP: live connection to ${raw_ip}:${port}.${rest}"
+        return 0
+    fi
+
+    # process stayed alive but logs show an IPv6 formatting problem
+    if ipv6_format_error_in_logs "$svc" "$ip"; then
+        echo -e "${yellow}Detected IPv6 address formatting issue in logs - retrying with [${raw_ip}]...${rest}"
+        set_exec_option "$svc" --iran-ip "[$raw_ip]" set
+        $SUDO systemctl daemon-reload
+        $SUDO systemctl restart "$svc"
+        if wait_links "$svc" "$raw_ip" "$port" 10; then
+            echo -e "${green}$svc is UP: live IPv6 connection to [${raw_ip}]:${port}.${rest}"
+            return 0
         fi
     fi
+    echo -e "${yellow}No live connection to ${raw_ip}:${port} yet. Most common causes:${rest}"
+    echo -e "${yellow}  1) the Iran side is not installed/started yet, or its firewall blocks port $port${rest}"
+    echo -e "${yellow}  2) password or SNI differ between the two servers${rest}"
+    echo -e "${yellow}  3) IPv6 routing between Iran and Kharej is blocked or not configured${rest}"
+    echo -e "${yellow}  4) the SNI domain cannot be resolved (menu 9 shows it)${rest}"
+    echo -e "${yellow}Logs: journalctl -u $svc -n 50${rest}"
 }
 
 show_peer_reminder() {
@@ -1050,8 +1045,8 @@ show_peer_reminder() {
 run_tunnel_install() {
     local preset="$1"    # default | advanced
     local server_choice sni password server_ip target_ip="127.0.0.1"
-    local use_fake ratio noise_flag="" port_spec item iran_p local_p
-    local created_units=() svc ssh_list
+    local port_spec item iran_p local_p svc ssh_list seen=" "
+    local -a created_units=() items=() conflict=()
 
     root_access
     check_dependencies
@@ -1089,6 +1084,7 @@ run_tunnel_install() {
     check_sni_dns "$sni"
     prompt_keep_ufw
     compute_common_flags "$IP_PROTO"
+    NOISE_FLAG=""
 
     if [ "$TUNNEL_MODE" == "multiport" ]; then
         # ------------------------ MULTIPORT MODE ------------------------
@@ -1105,25 +1101,18 @@ run_tunnel_install() {
         else
             if [ "$preset" == "default" ]; then
                 LPORT_RANGE="23-65535"
-                local p conflict=()
-                for p in $(ssh_ports); do
-                    [ "$p" -ge 23 ] && conflict+=("$p")
-                done
+                mapfile -t conflict < <(ssh_conflict_ports)
                 if [ ${#conflict[@]} -gt 0 ]; then
+                    abort_if_ssh_on_443 "${conflict[@]}"
                     LPORT_RANGE=$(compute_safe_lport_range "${conflict[@]}")
                     echo -e "${yellow}sshd detected on port(s) ${conflict[*]} - auto-adjusted forward range to $LPORT_RANGE so SSH stays reachable.${rest}"
                 fi
             else
                 choose_lport_range
-                read -r -p "Do you want to use fake upload? (yes/no): " use_fake
-                if [ "$use_fake" == "yes" ]; then
-                    prompt_valid "Enter upload-to-download ratio (e.g. 5 for 5:1): " v_posint "Enter a whole number >= 1."
-                    ratio="$REPLY_VALUE"
-                    [ "$ratio" -gt 1 ] && noise_flag=" --noise:$((ratio - 1))"
-                fi
+                prompt_noise
             fi
             check_port_443_free
-            arguments="--iran --lport:$LPORT_RANGE --sni:$sni --password:$password$IPV6_FLAG$noise_flag$KEEP_UFW_FLAG$KEEP_OS_LIMIT_FLAG$CONN_AGE_FLAG"
+            arguments="--iran --lport:$LPORT_RANGE --sni:$sni --password:$password$IPV6_FLAG$NOISE_FLAG$KEEP_UFW_FLAG$KEEP_OS_LIMIT_FLAG$CONN_AGE_FLAG"
             open_ufw_range "${LPORT_RANGE/-/:}"
             open_firewalld_range "$LPORT_RANGE"
         fi
@@ -1147,8 +1136,9 @@ run_tunnel_install() {
                 "Invalid port specification. Use numbers 1-65535 like 2087, 443,2087 or 8443:2087."
             port_spec="${REPLY_VALUE// /}"
 
-            local IFS=','
-            for item in $port_spec; do
+            # split into an array: IFS stays untouched for the rest of the script
+            IFS=',' read -r -a items <<< "$port_spec"
+            for item in "${items[@]}"; do
                 if [[ "$item" == *:* ]]; then
                     iran_p="${item%%:*}"
                     local_p="${item##*:}"
@@ -1156,6 +1146,11 @@ run_tunnel_install() {
                     iran_p="$item"
                     local_p="$item"
                 fi
+                if [[ "$seen" == *" $iran_p "* ]]; then
+                    echo -e "${yellow}Iran port $iran_p is listed twice - keeping the first entry.${rest}"
+                    continue
+                fi
+                seen+="$iran_p "
                 svc="rtt-port-${iran_p}.service"
                 if [ -f "$UNIT_DIR/$svc" ]; then
                     echo -e "${yellow}$svc already exists and will be updated.${rest}"
@@ -1166,14 +1161,7 @@ run_tunnel_install() {
                 created_units+=("$svc")
             done
         else
-            if [ "$preset" == "advanced" ]; then
-                read -r -p "Do you want to use fake upload? (yes/no): " use_fake
-                if [ "$use_fake" == "yes" ]; then
-                    prompt_valid "Enter upload-to-download ratio (e.g. 5 for 5:1): " v_posint "Enter a whole number >= 1."
-                    ratio="$REPLY_VALUE"
-                    [ "$ratio" -gt 1 ] && noise_flag=" --noise:$((ratio - 1))"
-                fi
-            fi
+            [ "$preset" == "advanced" ] && prompt_noise
             echo -e "${cyan}Enter Iran listening/forward port(s) separated by commas (no multiport).${rest}"
             echo "  Examples: 2087   |   443,2087,8443"
             prompt_valid "Port(s): " v_manual_ports \
@@ -1181,9 +1169,14 @@ run_tunnel_install() {
             port_spec="${REPLY_VALUE// /}"
             ssh_list=" $(ssh_ports | tr '\n' ' ') "
 
-            local IFS=','
-            for item in $port_spec; do
+            IFS=',' read -r -a items <<< "$port_spec"
+            for item in "${items[@]}"; do
                 iran_p="${item%%:*}"
+                if [[ "$seen" == *" $iran_p "* ]]; then
+                    echo -e "${yellow}Port $iran_p is listed twice - skipping the duplicate.${rest}"
+                    continue
+                fi
+                seen+="$iran_p "
                 if [[ "$ssh_list" == *" $iran_p "* ]]; then
                     echo -e "${red}WARNING: port $iran_p is used by sshd! Skipping to protect SSH access.${rest}"
                     continue
@@ -1193,7 +1186,7 @@ run_tunnel_install() {
                 if [ -f "$UNIT_DIR/$svc" ]; then
                     echo -e "${yellow}$svc already exists and will be updated.${rest}"
                 fi
-                arguments="--iran --lport:$iran_p --sni:$sni --password:$password$IPV6_FLAG$noise_flag$KEEP_UFW_FLAG$KEEP_OS_LIMIT_FLAG$CONN_AGE_FLAG"
+                arguments="--iran --lport:$iran_p --sni:$sni --password:$password$IPV6_FLAG$NOISE_FLAG$KEEP_UFW_FLAG$KEEP_OS_LIMIT_FLAG$CONN_AGE_FLAG"
                 write_unit "$svc" "RTT Manual Port Tunnel (IPv${IP_PROTO}, Port ${iran_p})" "$INSTALL_DIR/RTT $arguments"
                 open_ufw_range "$iran_p"
                 open_firewalld_range "$iran_p"
@@ -1232,7 +1225,7 @@ install_default() { run_tunnel_install default; }
 install()         { run_tunnel_install advanced; }
 
 configure_arguments2() {
-    local server_ip password sni is_main_server main_ip ip num_ips use_fake ratio noise_flag=""
+    local server_ip password sni is_main_server main_ip ip num_ips
     prompt_ip_protocol
 
     read -r -p "Which server do you want to use? (1 for Iran, 2 for Kharej): " server_choice
@@ -1269,13 +1262,8 @@ configure_arguments2() {
         password="$REPLY_VALUE"
         choose_lport_range
         check_port_443_free
-        read -r -p "Do you want to use fake upload? (yes/no): " use_fake
-        if [ "$use_fake" == "yes" ]; then
-            prompt_valid "Enter upload-to-download ratio (e.g. 5 for 5:1): " v_posint "Enter a whole number >= 1."
-            ratio="$REPLY_VALUE"
-            [ "$ratio" -gt 1 ] && noise_flag=" --noise:$((ratio - 1))"
-        fi
-        arguments="--iran --lport:$LPORT_RANGE --password:$password --sni:$sni$IPV6_FLAG$noise_flag$KEEP_UFW_FLAG$KEEP_OS_LIMIT_FLAG$CONN_AGE_FLAG"
+        prompt_noise
+        arguments="--iran --lport:$LPORT_RANGE --password:$password --sni:$sni$IPV6_FLAG$NOISE_FLAG$KEEP_UFW_FLAG$KEEP_OS_LIMIT_FLAG$CONN_AGE_FLAG"
         open_ufw_range "${LPORT_RANGE/-/:}"
         open_firewalld_range "$LPORT_RANGE"
 
@@ -1317,27 +1305,13 @@ load-balancer() {
     show_peer_reminder "$server_choice" "$IP_PROTO"
 }
 
-install_custom() {
-    root_access
-    check_dependencies
-    install_selected_version
-    read -r -p "Enter RTT arguments: " arguments
-
-    write_unit custom_tunnel.service "RTT Custom Tunnel Service" "$INSTALL_DIR/$arguments"
-    $SUDO systemctl daemon-reload
-    $SUDO systemctl enable custom_tunnel.service > /dev/null 2>&1
-    apply_kernel_tuning
-    install_watchdog
-    $SUDO systemctl restart custom_tunnel.service
-}
-
 # ------------------------------------------------- editing existing services
 set_exec_option() {
     local path="$UNIT_DIR/$1" opt="$2" val="$3" mode="${4:-set}"
-    local line tok new tmp
+    local line tok new tmp IFS=' '
     local -a toks out=()
     line=$(grep -m1 '^ExecStart=' "$path") || return 1
-    IFS=' ' read -r -a toks <<< "${line#ExecStart=}"
+    read -r -a toks <<< "${line#ExecStart=}"
     for tok in "${toks[@]}"; do
         [ -n "$tok" ] || continue
         case "$tok" in
@@ -1512,7 +1486,7 @@ change_iran_ip()  { change_service_option --iran-ip "IRAN IP (IPv4 or IPv6)" v_h
 # ----------------------------------------------------- diagnostics and logs
 diagnose() {
     root_access
-    local svc role pid ip raw_ip port lport sni links est v mode_lbl v6_mss
+    local svc role pid ip raw_ip port lport sni links est v mode_lbl v6_mss v6_addrs
     local -a svcs=()
     mapfile -t svcs < <(list_rtt_services)
 
@@ -1522,8 +1496,9 @@ diagnose() {
         return
     fi
     v=$(rtt_version)
+    v6_addrs=$(server_ipv6_addrs | tr '\n' ' ' | sed 's/ $//')
     echo "RTT binary  : ${v:-unknown}    watchdog timer: $(systemctl is-active rtt-watchdog.timer 2>/dev/null)"
-    echo "Server IPv6 : $(server_ipv6_addrs | tr '\n' ' ' | sed 's/ $//'; [ -z "$(server_ipv6_addrs)" ] && echo 'none')"
+    echo "Server IPv6 : ${v6_addrs:-none}"
 
     for svc in "${svcs[@]}"; do
         role=$(service_role "$svc")
@@ -1603,9 +1578,9 @@ diagnose() {
     if [ -r /proc/sys/net/netfilter/nf_conntrack_count ]; then
         echo "Conntrack          : $(cat /proc/sys/net/netfilter/nf_conntrack_count) / $(cat "$CT_MAX_PATH" 2>/dev/null)"
     fi
-    echo "MSS clamp (IPv4)   : $(iptables -t mangle -S 2>/dev/null | grep -c -- "--set-mss $TUNNEL_MSS")   (expected 3)"
+    echo "MSS clamp (IPv4)   : $(iptables -w -t mangle -S 2>/dev/null | grep -c -- "--set-mss $TUNNEL_MSS")   (expected 3)"
     if [ -f /proc/net/if_inet6 ] && command -v ip6tables >/dev/null 2>&1; then
-        v6_mss=$(ip6tables -t mangle -S 2>/dev/null | grep -c -- "--set-mss $TUNNEL_MSS_V6")
+        v6_mss=$(ip6tables -w -t mangle -S 2>/dev/null | grep -c -- "--set-mss $TUNNEL_MSS_V6")
         echo "MSS clamp (IPv6)   : $v6_mss   (expected 3)"
     fi
     echo -e "\n${cyan}If the tunnel is DOWN: compare password + SNI + port(s) on both servers (menus 19/20), make sure Iran firewall allows the port, then run menu 8 on BOTH servers.${rest}"
@@ -1625,12 +1600,12 @@ show_logs() {
 # ------------------------------------------------------------------ watchdog
 install_watchdog() {
     root_access
-    echo -e "${cyan}===> Installing the connection watchdog (v6 - IPv4/IPv6 + Manual Ports)...${rest}"
-    mkdir -p "$STATE_DIR" "$MANUAL_DIR"
+    echo -e "${cyan}===> Installing the connection watchdog (v6.1 - IPv4/IPv6 + Manual Ports)...${rest}"
+    mkdir -p "$STATE_DIR" "$MANUAL_DIR" "$(dirname "$WATCHDOG_SCRIPT")"
 
     cat <<'WDEOF' > "$WATCHDOG_SCRIPT"
 #!/bin/bash
-# RTT watchdog v6 - conservative self-healing for all RTT services (IPv4/IPv6 + manual ports).
+# RTT watchdog v6.1 - conservative self-healing for all RTT services (IPv4/IPv6 + manual ports).
 
 UNIT_DIR="/etc/systemd/system"
 STATE_DIR="/var/lib/rtt-watchdog"
@@ -1789,27 +1764,32 @@ check_service() {
     fi
 }
 
+mss_rules_ok() {   # true when both v4 and (if present) v6 clamp rules exist
+    local n n6
+    n=$(timeout 10 iptables -w -t mangle -S 2>/dev/null | grep -c -- "--set-mss $1")
+    [ "${n:-0}" -ge 3 ] || return 1
+    if [ -n "$2" ] && [ -f /proc/net/if_inet6 ] && command -v ip6tables >/dev/null 2>&1; then
+        n6=$(timeout 10 ip6tables -w -t mangle -S 2>/dev/null | grep -c -- "--set-mss $2")
+        [ "${n6:-0}" -ge 3 ] || return 1
+    fi
+    return 0
+}
+
 ensure_mss_clamp() {
     [ -x "$MSS_CLAMP_SCRIPT" ] || return
     command -v iptables > /dev/null 2>&1 || return
-    local mss mss6 n n6 need=0 n2 now last
+    local mss mss6 now last
     mss=$(sed -n 's/^MSS=//p' "$MSS_CLAMP_SCRIPT" | head -n1)
     mss6=$(sed -n 's/^MSS_V6=//p' "$MSS_CLAMP_SCRIPT" | head -n1)
     [[ "$mss" =~ ^[0-9]+$ ]] || return
 
-    n=$(timeout 10 iptables -w -t mangle -S 2>/dev/null | grep -c -- "--set-mss $mss")
-    [ "${n:-0}" -lt 3 ] && need=1
-
-    if [ -n "$mss6" ] && [ -f /proc/net/if_inet6 ] && command -v ip6tables >/dev/null 2>&1; then
-        n6=$(timeout 10 ip6tables -w -t mangle -S 2>/dev/null | grep -c -- "--set-mss $mss6")
-        [ "${n6:-0}" -lt 3 ] && need=1
+    if mss_rules_ok "$mss" "$mss6"; then
+        rm -f "$STATE_DIR/mss.fail"
+        return
     fi
 
-    [ "$need" -eq 0 ] && { rm -f "$STATE_DIR/mss.fail"; return; }
-
     "$MSS_CLAMP_SCRIPT" > /dev/null 2>&1
-    n2=$(timeout 10 iptables -w -t mangle -S 2>/dev/null | grep -c -- "--set-mss $mss")
-    if [ "${n2:-0}" -ge 3 ]; then
+    if mss_rules_ok "$mss" "$mss6"; then
         log "MSS clamp rules (IPv4/IPv6) were missing - re-applied."
         rm -f "$STATE_DIR/mss.fail"
     else
@@ -1867,7 +1847,7 @@ EOF
 
     $SUDO systemctl daemon-reload
     $SUDO systemctl enable --now rtt-watchdog.timer > /dev/null 2>&1
-    echo -e "${green}Watchdog v6 installed (checks every 60s; supports IPv4, IPv6, Multiport & Manual Ports).${rest}"
+    echo -e "${green}Watchdog installed (checks every 60s; supports IPv4, IPv6, Multiport & Manual Ports).${rest}"
 }
 
 uninstall_watchdog() {
@@ -1956,12 +1936,20 @@ stop_tunnel() {
 }
 
 start_lb_tunnel() {
+    if [ ! -f "$UNIT_DIR/lbtunnel.service" ]; then
+        echo -e "${red}The Load-balancer is not installed.${rest}"
+        return
+    fi
     rm -f "$MANUAL_DIR/lbtunnel.service.manual_stop"
     $SUDO systemctl restart lbtunnel.service
     check_lb_tunnel_status
 }
 
 stop_lb_tunnel() {
+    if [ ! -f "$UNIT_DIR/lbtunnel.service" ]; then
+        echo -e "${red}The Load-balancer is not installed.${rest}"
+        return
+    fi
     mkdir -p "$MANUAL_DIR"
     touch "$MANUAL_DIR/lbtunnel.service.manual_stop"
     $SUDO systemctl stop lbtunnel.service
@@ -1985,39 +1973,48 @@ remove_rtt_service() {   # <unit>
 nat_leftover_hint() {   # <lport range a-b>
     [[ "$1" == *-* ]] || return 0
     local pat="${1/-/:}"
-    if iptables -t nat -S 2>/dev/null | grep -Eq -- "--dports? $pat"; then
+    if iptables -w -t nat -S 2>/dev/null | grep -Eq -- "--dports? $pat"; then
         echo -e "${yellow}NAT redirect rules for ports $1 are still present (RTT could not clean them up).${rest}"
         echo "They keep those ports redirected to a tunnel that no longer exists."
         if confirm "Flush the NAT table now? (this removes ALL NAT rules on this server)"; then
-            iptables -t nat -F
-            iptables -t nat -X
-            ip6tables -t nat -F 2>/dev/null
-            ip6tables -t nat -X 2>/dev/null
+            iptables -w -t nat -F
+            iptables -w -t nat -X
+            ip6tables -w -t nat -F 2>/dev/null
+            ip6tables -w -t nat -X 2>/dev/null
             echo "NAT table flushed."
         fi
     fi
 }
 
+uninstall_one() {   # <unit>
+    local svc="$1" role lport
+    role=$(service_role "$svc")
+    lport=$(exec_arg "$svc" --lport)
+    remove_rtt_service "$svc"
+    [ "$role" == "iran" ] && nat_leftover_hint "$lport"
+    return 0
+}
+
+remove_binary_if_unused() {
+    if [ -z "$(list_rtt_services)" ]; then
+        $SUDO rm -f "$INSTALL_DIR/RTT" "$INSTALL_DIR/RTT.bak" "$INSTALL_DIR/install.sh" 2>/dev/null
+    fi
+}
+
 lb_uninstall() {
     root_access
-    local role lport
     if [ ! -f "$UNIT_DIR/lbtunnel.service" ]; then
         echo "The Load-balancer is not installed."
         return
     fi
-    role=$(service_role lbtunnel.service)
-    lport=$(exec_arg lbtunnel.service --lport)
-    remove_rtt_service lbtunnel.service
-    [ "$role" == "iran" ] && nat_leftover_hint "$lport"
-    if ! other_rtt_services_installed "lbtunnel.service"; then
-        $SUDO rm -f "$INSTALL_DIR/RTT" "$INSTALL_DIR/install.sh" 2>/dev/null
-    fi
+    uninstall_one lbtunnel.service
+    remove_binary_if_unused
     echo "Uninstallation completed successfully."
 }
 
 uninstall() {
     root_access
-    local role lport svc pick
+    local svc pick idx
     local -a targets=() manual_svcs=()
     [ -f "$UNIT_DIR/tunnel.service" ] && targets+=("tunnel.service")
     mapfile -t manual_svcs < <(list_manual_port_services)
@@ -2031,14 +2028,11 @@ uninstall() {
     fi
 
     if [ ${#targets[@]} -eq 1 ]; then
-        svc="${targets[0]}"
-        role=$(service_role "$svc")
-        lport=$(exec_arg "$svc" --lport)
-        remove_rtt_service "$svc"
-        [ "$role" == "iran" ] && nat_leftover_hint "$lport"
+        confirm "Uninstall ${targets[0]}?" || { echo "Cancelled."; return; }
+        uninstall_one "${targets[0]}"
     else
         echo -e "${cyan}Installed tunnel services:${rest}"
-        local idx=1
+        idx=1
         for svc in "${targets[@]}"; do
             echo "  $idx) $svc"
             idx=$((idx + 1))
@@ -2047,26 +2041,17 @@ uninstall() {
         read -r -p "Choose number or 'a' for all: " pick
         if [ "$pick" == "a" ] || [ "$pick" == "A" ]; then
             for svc in "${targets[@]}"; do
-                role=$(service_role "$svc")
-                lport=$(exec_arg "$svc" --lport)
-                remove_rtt_service "$svc"
-                [ "$role" == "iran" ] && nat_leftover_hint "$lport"
+                uninstall_one "$svc"
             done
         elif [[ "$pick" =~ ^[0-9]+$ ]] && [ "$pick" -ge 1 ] && [ "$pick" -le ${#targets[@]} ]; then
-            svc="${targets[$((pick - 1))]}"
-            role=$(service_role "$svc")
-            lport=$(exec_arg "$svc" --lport)
-            remove_rtt_service "$svc"
-            [ "$role" == "iran" ] && nat_leftover_hint "$lport"
+            uninstall_one "${targets[$((pick - 1))]}"
         else
             echo "Invalid selection."
             return
         fi
     fi
 
-    if [ -z "$(list_rtt_services)" ]; then
-        $SUDO rm -f "$INSTALL_DIR/RTT" "$INSTALL_DIR/install.sh" 2>/dev/null
-    fi
+    remove_binary_if_unused
     echo "Uninstallation completed successfully."
 }
 
@@ -2111,7 +2096,7 @@ main() {
     version=$(rtt_version)
 
     clear
-    echo -e "${cyan}Radkesvat Fixed By Parham Pahlean (v5.2 IPv6 + Manual Port + Anti-Drop)${rest}"
+    echo -e "${cyan}Radkesvat Fixed By Parham Pahlean (v5.3 IPv6 + Manual Port + Anti-Drop)${rest}"
     echo -e "IPv4: ${cyan}${myip:-none}${rest}   IPv6: ${cyan}${myip6:-none}${rest}   RTT version: ${cyan}${version:-not installed}${rest}"
     echo -e "${yellow}******************************${rest}"
     check_tunnel_status
@@ -2125,6 +2110,8 @@ main() {
     echo -e "${yellow} ----------------------------${rest}"
     echo -e "${green}6) Install Load-balancer (IPv4/IPv6)${rest}"
     echo -e "${red}7) Uninstall Load-balancer${rest}"
+    echo "12) Start Load-balancer"
+    echo "13) Stop Load-balancer"
     echo -e "${yellow} ----------------------------${rest}"
     echo -e "${green}8) Apply ALL stability fixes to the installed tunnel (recommended)${rest}"
     echo -e "${cyan}9) Diagnose connection (links, DNS, kernel, logs)${rest}"
@@ -2148,13 +2135,15 @@ main() {
         2) uninstall ;;
         3) start_tunnel ;;
         4) stop_tunnel ;;
-        5) check_tunnel_status ;;
+        5) check_tunnel_status; check_lb_tunnel_status ;;
         6) load-balancer ;;
         7) lb_uninstall ;;
         8) apply_all_fixes ;;
         9) diagnose ;;
         10) show_logs ;;
         11) install ;;
+        12) start_lb_tunnel ;;
+        13) stop_lb_tunnel ;;
         18) root_access; apply_kernel_tuning ;;
         19) change_sni ;;
         20) change_password ;;
