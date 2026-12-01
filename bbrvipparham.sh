@@ -1,23 +1,30 @@
 #!/bin/bash
 # =========================================================================
-# RTT (ReverseTlsTunnel) Installer - v5.3 (Virtual IP 10.0.0.1 <-> 10.0.0.2)
+# RTT (ReverseTlsTunnel) Installer - v5.2 (IPv6 + Manual Port + Bugfixes)
 # =========================================================================
 # Goal: a fast, light and stable Iran <-> Kharej tunnel without random drops.
 #
-#  v5.3 changes
-#   * Added Virtual/Local IP transport (Iran: 10.0.0.1 <-> Kharej: 10.0.0.2):
-#       - During tunnel install (menus 1, 11, 6), prompts whether to route
-#         Iran <-> Kharej tunnel traffic through 10.0.0.1 and 10.0.0.2.
-#       - Can auto-create a persistent virtual tunnel interface (rtt-vlink0)
-#         using GRE (gre/ip6gre) or IPIP (ipip/ip6tnl) over IPv4 or IPv6,
-#         OR use an already-existing 10.0.0.1 / 10.0.0.2 link (e.g. GRETAP/WG).
-#       - Configures rp_filter=0, explicit /32 host routes with src IP,
-#         MTU tuning, dedicated MSS clamp (1240) on rtt-vlink0, systemd boot
-#         ordering, watchdog self-healing, diagnostics ping test, and
-#         standalone menu 12 to manage the virtual link.
-#
 #  v5.2 changes
-#   * IPv6 tunnel support + Manual Port Forwarding (non-multiport) + bugfixes.
+#   * Added IPv6 tunnel support across Install (Default & Advanced),
+#     Load-balancer, Change IRAN IP, Diagnostics, Watchdog, and ip6tables
+#     MSS clamping (MSS=1220 for IPv6, MSS=1340 for IPv4).
+#   * Added Manual Port Forwarding (non-multiport) mode inside the tunnel
+#     install menus: supports single port (2087), multiple ports
+#     (443,2087,8443), or mapped ports on Kharej (iran_port:local_port,
+#     e.g. 8443:2087). Each manual port runs as rtt-port-<port>.service.
+#   * Fixed connection & script bugs:
+#       - IPv6 & hostname link counting in verify/diagnose/watchdog via
+#         canonical IPv6 matching on the exact Peer column of ss.
+#       - Multi-port & systemd-socket (Ubuntu 22.10+) SSH port detection
+#         and safe range calculation excluding ALL SSH ports.
+#       - Binary backup/restore and graceful stop in install_rtt() to avoid
+#         corrupt binaries or "Text file busy" failures.
+#       - Auto-detection of --ipv6 flag and automatic IPv6 bracket fallback
+#         if an RTT build expects [IPv6] vs raw IPv6.
+#       - Persist tcp_bbr in modules-load.d on BOTH Iran and Kharej, plus
+#         net.ipv6.bindv6only = 0 for reliable dual-stack binding.
+#       - Diagnose counts connections by service PID (not hardcoded :443).
+#       - NAT cleanup prompt only triggers for multiport ranges.
 # =========================================================================
 
 #colors
@@ -34,22 +41,14 @@ INSTALL_DIR="/root"
 UNIT_DIR="/etc/systemd/system"
 TUNNEL_MSS=1340
 TUNNEL_MSS_V6=1220
-VLINK_MSS=1240
 CONN_AGE=4800
 DEFAULT_SNI="samsung.com"
 DEFAULT_PASSWORD="123"
 RTT_INSTALLER_URL="https://raw.githubusercontent.com/radkesvat/ReverseTlsTunnel/master/scripts/install.sh"
 RTT_LATEST_API="https://api.github.com/repos/radkesvat/ReverseTlsTunnel/releases/latest"
 
-VLINK_IF="rtt-vlink0"
-VLINK_IRAN_IP="10.0.0.1"
-VLINK_KHAREJ_IP="10.0.0.2"
-VLINK_SCRIPT="/usr/local/sbin/rtt-vlink.sh"
-VLINK_SERVICE="$UNIT_DIR/rtt-vlink.service"
-
 STATE_DIR="/var/lib/rtt-watchdog"
 BACKUP_DIR="$STATE_DIR/backup"
-VLINK_CONF="$STATE_DIR/vlink.conf"
 MANUAL_DIR="/run/rtt-watchdog"          # "stopped on purpose" markers (cleared at boot)
 SYSCTL_FILE="/etc/sysctl.d/99-rtt-tunnel-tuning.conf"
 MODULES_FILE="/etc/modules-load.d/rtt-tunnel.conf"
@@ -64,7 +63,6 @@ KEEP_UFW_FLAG=""
 KEEP_OS_LIMIT_FLAG=""
 CONN_AGE_FLAG=""
 IPV6_FLAG=""
-USE_VIRTUAL_IP=0
 LPORT_RANGE="23-65535"
 REPLY_VALUE=""
 PASS_HINT="Password must not contain spaces or any of: \$ % \\ ' \" \` ; | & < > ( ) { } * ?"
@@ -117,6 +115,7 @@ other_rtt_services_installed() {
 
 exec_line_of() { grep -m1 '^ExecStart=' "$UNIT_DIR/$1" 2>/dev/null; }
 
+# exec_arg <unit> <--option>  ->  value of --option:value in the ExecStart line
 exec_arg() { exec_line_of "$1" | tr ' ' '\n' | sed -n "s/^$2://p" | head -n1; }
 
 service_role() {
@@ -128,6 +127,7 @@ service_role() {
     fi
 }
 
+# portable (no "systemctl show --value": missing on old systemd)
 service_pid() {
     local p
     p=$(systemctl show -p MainPID "$1" 2>/dev/null | cut -d= -f2)
@@ -135,6 +135,7 @@ service_pid() {
     echo "$p"
 }
 
+# true when the SAME pid is still alive ~8s after (re)start => no crash loop
 service_stable() {
     local p1 p2
     sleep 3; p1=$(service_pid "$1")
@@ -167,6 +168,7 @@ version_gt() {
     [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" = "$1" ]
 }
 
+# listening_ok <pid>  : does this pid own a listening TCP socket?
 listening_ok() {
     [ "${1:-0}" -gt 0 ] 2>/dev/null || return 1
     ss -tlnp 2>/dev/null | grep -q "pid=${1},"
@@ -181,6 +183,7 @@ canon_ipv6() {
     echo "${ip,,}"
 }
 
+# count_links <pid> <ip_or_host> <port> : established sockets of <pid> towards peer ip:port
 count_links() {
     local pid="$1" raw_ip port="$3" target
     raw_ip=$(strip_brackets "$2")
@@ -272,6 +275,7 @@ v_range() {
     [ "$a" -ge 23 ] && [ "$b" -le 65535 ] && [ "$a" -le "$b" ]
 }
 
+# Validates comma-separated ports: "2087", "443,2087,8443", or "8443:2087,443"
 v_manual_ports() {
     local spec="${1// /}" item a b
     [ -n "$spec" ] || return 1
@@ -289,6 +293,7 @@ v_manual_ports() {
     return 0
 }
 
+# range_has <a-b> <port>...  : true if ANY of the ports is inside the range
 range_has() {
     local a=${1%-*} b=${1#*-} p
     shift
@@ -298,6 +303,7 @@ range_has() {
     return 1
 }
 
+# prompt_valid "<prompt>" <validator> "<error text>" [default]  -> $REPLY_VALUE
 prompt_valid() {
     local v
     while true; do
@@ -315,7 +321,7 @@ prompt_valid() {
     done
 }
 
-confirm() {
+confirm() {   # default answer is NO
     local a
     read -r -p "$1 [y/N]: " a || return 1
     [[ "$a" =~ ^[Yy] ]]
@@ -350,7 +356,7 @@ check_dependencies() {
     for dep in wget curl unzip iptables lsof; do
         command -v "$dep" > /dev/null 2>&1 || missing+=("$dep")
     done
-    if ! command -v ss > /dev/null 2>&1 || ! command -v ip > /dev/null 2>&1; then
+    if ! command -v ss > /dev/null 2>&1; then
         if [ "$package_manager" == "apt-get" ]; then missing+=("iproute2"); else missing+=("iproute"); fi
     fi
 
@@ -364,7 +370,7 @@ check_dependencies() {
         fi
     fi
 
-    for dep in wget curl unzip iptables ss ip; do
+    for dep in wget curl unzip iptables ss; do
         if ! command -v "$dep" > /dev/null 2>&1; then
             echo -e "${red}Required command '$dep' is still missing. Install it manually and run the script again.${rest}"
             exit 1
@@ -372,6 +378,7 @@ check_dependencies() {
     done
 }
 
+# firewalld: opens a port or range (e.g. "2087" or "23-65535") for both IPv4 & IPv6
 open_firewalld_range() {
     if command -v firewall-cmd &> /dev/null && $SUDO systemctl is-active --quiet firewalld; then
         echo -e "${yellow}firewalld detected and active. Opening ${1}/tcp...${rest}"
@@ -391,6 +398,7 @@ prompt_keep_ufw() {
     fi
 }
 
+# open_ufw_range <port_or_a:b>
 open_ufw_range() {
     if [ -n "$KEEP_UFW_FLAG" ]; then
         $SUDO ufw allow "${1}/tcp" > /dev/null 2>&1
@@ -406,6 +414,7 @@ ssh_ports() {
     } | grep -E '^[0-9]+$' | sort -un
 }
 
+# Computes the largest safe range inside 23-65535 containing 443 that excludes ALL ssh ports
 compute_safe_lport_range() {
     local low=23 high=65535 p
     for p in "$@"; do
@@ -442,7 +451,7 @@ choose_lport_range() {
     done
 }
 
-check_port_free() {
+check_port_free() {   # <port>
     local port="$1" who
     who=$(ss -tlnp 2>/dev/null | awk -v p="$port" '$4 ~ ("[:.]" p "$")' | grep -oE '"[^"]+"' | head -n1)
     [ -n "$who" ] || return 0
@@ -460,7 +469,7 @@ check_sni_dns() {
     fi
 }
 
-tcp_probe() {
+tcp_probe() {   # <ip_or_host> <port>
     local raw_ip port="$2"
     raw_ip=$(strip_brackets "$1")
     if command -v python3 >/dev/null 2>&1; then
@@ -474,13 +483,13 @@ s.close()
     timeout 5 bash -c "exec 3<>/dev/tcp/$raw_ip/$port" 2>/dev/null
 }
 
-check_iran_reachable() {
+check_iran_reachable() {   # <ip> <port>
     local raw_ip
     raw_ip=$(strip_brackets "$1")
     if tcp_probe "$raw_ip" "$2"; then
         echo -e "${green}Iran server ${raw_ip}:${2} is reachable.${rest}"
     else
-        echo -e "${yellow}Cannot reach ${raw_ip}:${2} right now. Expected if the Iran side is not installed/started yet; otherwise check the IP, routing, and Iran firewall (port $2).${rest}"
+        echo -e "${yellow}Cannot reach ${raw_ip}:${2} right now. Expected if the Iran side is not installed/started yet; otherwise check the IP, IPv6 routing, and the Iran firewall (port $2).${rest}"
     fi
 }
 
@@ -505,9 +514,10 @@ check_ipv6_ready() {
     fi
 }
 
-# compute_common_flags [ip_proto: 4|6] [use_virtual_ip: 0|1]
+# Flags shared by every new install (both roles).
+# compute_common_flags [ip_proto: 4|6]
 compute_common_flags() {
-    local proto="${1:-4}" use_vip="${2:-0}" v
+    local proto="${1:-4}" v
     KEEP_OS_LIMIT_FLAG=""
     CONN_AGE_FLAG=""
     IPV6_FLAG=""
@@ -521,354 +531,9 @@ compute_common_flags() {
     else
         echo -e "${yellow}RTT $v is older than 5.5 - skipping --connection-age.${rest}"
     fi
-    # When virtual IP mode (10.0.0.1 <-> 10.0.0.2) is active, RTT itself talks
-    # IPv4 inside the virtual link even if the outer tunnel uses IPv6.
-    if [ "$use_vip" != "1" ] && [ "$proto" == "6" ] && rtt_supports_flag "--ipv6"; then
+    if [ "$proto" == "6" ] && rtt_supports_flag "--ipv6"; then
         IPV6_FLAG=" --ipv6"
     fi
-}
-
-# -------------------------------------- virtual local IP (10.0.0.1 <-> 10.0.0.2)
-vlink_has_ip() {
-    ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$1"
-}
-
-detect_local_ip_for_peer() {   # <peer_ip> <proto: 4|6>
-    local peer="$1" proto="$2" src=""
-    if [ "$proto" == "6" ]; then
-        src=$(ip -6 route get "$peer" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')
-        [ -z "$src" ] && src=$(server_ipv6_addrs | head -n1)
-    else
-        src=$(ip -4 route get "$peer" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')
-        [ -z "$src" ] && src=$(hostname -I 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i !~ /:/) {print $i; exit}}')
-    fi
-    echo "$src"
-}
-
-open_vlink_firewall() {
-    local encap="$1" proto="$2"
-    # Allow all traffic on the virtual link interface if UFW/firewalld is active
-    if command -v ufw >/dev/null 2>&1 && $SUDO ufw status 2>/dev/null | grep -q "Status: active"; then
-        $SUDO ufw allow in on "$VLINK_IF" >/dev/null 2>&1
-        $SUDO ufw allow out on "$VLINK_IF" >/dev/null 2>&1
-    fi
-    if command -v firewall-cmd >/dev/null 2>&1 && $SUDO systemctl is-active --quiet firewalld; then
-        $SUDO firewall-cmd --permanent --zone=trusted --add-interface="$VLINK_IF" >/dev/null 2>&1
-        if [ "$encap" == "gre" ]; then
-            $SUDO firewall-cmd --permanent --add-protocol=gre >/dev/null 2>&1
-        else
-            $SUDO firewall-cmd --permanent --add-protocol=ipencap >/dev/null 2>&1
-        fi
-        $SUDO firewall-cmd --reload >/dev/null 2>&1
-    fi
-    # Ensure protocol 47 (GRE) or 4 (IPIP) is accepted in iptables/ip6tables if default policy drops
-    if [ "$proto" == "4" ]; then
-        local pnum="47"
-        [ "$encap" == "ipip" ] && pnum="4"
-        iptables -C INPUT -p "$pnum" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p "$pnum" -j ACCEPT 2>/dev/null
-    elif [ "$proto" == "6" ] && command -v ip6tables >/dev/null 2>&1; then
-        local pnum="47"
-        [ "$encap" == "ipip" ] && pnum="4"
-        ip6tables -C INPUT -p "$pnum" -j ACCEPT 2>/dev/null || ip6tables -I INPUT 1 -p "$pnum" -j ACCEPT 2>/dev/null
-    fi
-}
-
-# create_vlink_service <role: 1=Iran|2=Kharej> <proto: 4|6> <encap: gre|ipip> <local_pub> <remote_pub>
-create_vlink_service() {
-    local role="$1" proto="$2" encap="$3" local_pub="$4" remote_pub="$5"
-    local local_vip peer_vip mtu kmod
-    if [ "$role" == "1" ]; then
-        local_vip="$VLINK_IRAN_IP"
-        peer_vip="$VLINK_KHAREJ_IP"
-    else
-        local_vip="$VLINK_KHAREJ_IP"
-        peer_vip="$VLINK_IRAN_IP"
-    fi
-
-    if [ "$proto" == "6" ]; then
-        mtu=1400
-        if [ "$encap" == "gre" ]; then kmod="ip6_gre"; else kmod="ip6_tunnel"; fi
-    else
-        if [ "$encap" == "gre" ]; then mtu=1420; kmod="ip_gre"; else mtu=1440; kmod="ipip"; fi
-    fi
-
-    mkdir -p "$STATE_DIR"
-    cat > "$VLINK_CONF" <<EOF
-VLINK_ROLE=$role
-VLINK_PROTO=$proto
-VLINK_ENCAP=$encap
-VLINK_LOCAL_PUB=$local_pub
-VLINK_REMOTE_PUB=$remote_pub
-VLINK_LOCAL_VIP=$local_vip
-VLINK_PEER_VIP=$peer_vip
-VLINK_MTU=$mtu
-VLINK_KMOD=$kmod
-EOF
-
-    cat > "$VLINK_SCRIPT" <<EOF
-#!/bin/bash
-# Persistent Virtual Local IP Tunnel ($VLINK_IRAN_IP <-> $VLINK_KHAREJ_IP) for RTT
-IFACE="$VLINK_IF"
-PROTO="$proto"
-ENCAP="$encap"
-LOCAL_PUB="$local_pub"
-REMOTE_PUB="$remote_pub"
-LOCAL_VIP="$local_vip"
-PEER_VIP="$peer_vip"
-MTU="$mtu"
-MSS="$VLINK_MSS"
-KMOD="$kmod"
-
-modprobe "\$KMOD" 2>/dev/null || true
-
-# Clean any old interface with the same name
-ip link set "\$IFACE" down 2>/dev/null || true
-ip -6 tunnel del "\$IFACE" 2>/dev/null || true
-ip tunnel del "\$IFACE" 2>/dev/null || true
-ip link del "\$IFACE" 2>/dev/null || true
-
-if [ "\$PROTO" == "6" ]; then
-    if [ "\$ENCAP" == "gre" ]; then
-        ip -6 tunnel add "\$IFACE" mode ip6gre local "\$LOCAL_PUB" remote "\$REMOTE_PUB" hoplimit 64 || exit 1
-    else
-        ip -6 tunnel add "\$IFACE" mode ip6tnl local "\$LOCAL_PUB" remote "\$REMOTE_PUB" mode any hoplimit 64 || exit 1
-    fi
-else
-    if [ "\$ENCAP" == "gre" ]; then
-        ip tunnel add "\$IFACE" mode gre local "\$LOCAL_PUB" remote "\$REMOTE_PUB" ttl 255 || exit 1
-    else
-        ip tunnel add "\$IFACE" mode ipip local "\$LOCAL_PUB" remote "\$REMOTE_PUB" ttl 255 || exit 1
-    fi
-fi
-
-ip addr replace "\${LOCAL_VIP}/30" dev "\$IFACE"
-ip link set "\$IFACE" mtu "\$MTU" up
-
-# Disable rp_filter so tunneled packets on 10.0.0.1 / 10.0.0.2 are never dropped
-sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
-sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || true
-sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null 2>&1 || true
-sysctl -w "net.ipv4.conf.\${IFACE}.rp_filter=0" >/dev/null 2>&1 || true
-
-# Explicit host route ensuring traffic to peer virtual IP always uses local virtual IP
-ip route replace "\${PEER_VIP}/32" dev "\$IFACE" src "\$LOCAL_VIP"
-
-# Dedicated MSS clamp on virtual interface to avoid fragmentation over GRE/IPIP
-ipt() { timeout 15 iptables -w "\$@"; }
-ipt -t mangle -C INPUT   -i "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "\$MSS" 2>/dev/null \
-    || ipt -t mangle -A INPUT   -i "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "\$MSS"
-ipt -t mangle -C OUTPUT  -o "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "\$MSS" 2>/dev/null \
-    || ipt -t mangle -A OUTPUT  -o "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "\$MSS"
-ipt -t mangle -C FORWARD -o "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "\$MSS" 2>/dev/null \
-    || ipt -t mangle -A FORWARD -o "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "\$MSS"
-ipt -t mangle -C FORWARD -i "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "\$MSS" 2>/dev/null \
-    || ipt -t mangle -A FORWARD -i "\$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "\$MSS"
-exit 0
-EOF
-    chmod +x "$VLINK_SCRIPT"
-
-    cat > "$VLINK_SERVICE" <<EOF
-[Unit]
-Description=RTT Virtual Local IP Tunnel ($VLINK_IRAN_IP <-> $VLINK_KHAREJ_IP)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=$VLINK_SCRIPT
-RemainAfterExit=yes
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-    open_vlink_firewall "$encap" "$proto"
-    $SUDO systemctl daemon-reload
-    $SUDO systemctl enable "$VLINK_SERVICE" >/dev/null 2>&1
-
-    echo -e "${cyan}===> Bringing up virtual local interface $VLINK_IF ($local_vip <-> $peer_vip)...${rest}"
-    if ! $SUDO systemctl restart rtt-vlink.service; then
-        echo -e "${red}Failed to start rtt-vlink.service (kernel may not support $kmod / $encap).${rest}"
-        echo -e "${yellow}Try running: journalctl -u rtt-vlink.service -n 20${rest}"
-        return 1
-    fi
-
-    echo -e "${green}Virtual interface $VLINK_IF is UP: Local=$local_vip  Peer=$peer_vip  (mode: $encap / IPv$proto)${rest}"
-    if ping -c 2 -W 2 -I "$local_vip" "$peer_vip" >/dev/null 2>&1; then
-        echo -e "${green}Ping test OK: $local_vip -> $peer_vip is REACHABLE!${rest}"
-    else
-        echo -e "${yellow}No ping reply from $peer_vip yet. Expected if the other server hasn't created $VLINK_IF yet; otherwise verify the remote public IP and that $encap is allowed.${rest}"
-    fi
-    return 0
-}
-
-remove_vlink_service() {
-    $SUDO systemctl disable --now rtt-vlink.service 2>/dev/null
-    ip link set "$VLINK_IF" down 2>/dev/null || true
-    ip -6 tunnel del "$VLINK_IF" 2>/dev/null || true
-    ip tunnel del "$VLINK_IF" 2>/dev/null || true
-    ip link del "$VLINK_IF" 2>/dev/null || true
-    $SUDO rm -f "$VLINK_SERVICE" "$VLINK_SCRIPT" "$VLINK_CONF"
-    $SUDO systemctl daemon-reload
-    echo -e "${green}Virtual local IP tunnel ($VLINK_IF) removed.${rest}"
-}
-
-# Interactive prompt during tunnel installation
-# prompt_virtual_ip_mode <role: 1=Iran|2=Kharej> <proto: 4|6>
-# Sets $USE_VIRTUAL_IP (0 or 1)
-prompt_virtual_ip_mode() {
-    local role="$1" proto="$2" vmode encap local_vip peer_vip remote_pub local_pub auto_local
-    USE_VIRTUAL_IP=0
-
-    echo -e "${cyan}--- Virtual / Local IP Transport ($VLINK_IRAN_IP <-> $VLINK_KHAREJ_IP) ---${rest}"
-    if ! confirm "Do you want Iran <-> Kharej tunnel traffic to pass through virtual local IPs (Iran: $VLINK_IRAN_IP <-> Kharej: $VLINK_KHAREJ_IP)?"; then
-        return 0
-    fi
-
-    USE_VIRTUAL_IP=1
-    if [ "$role" == "1" ]; then
-        local_vip="$VLINK_IRAN_IP"
-        peer_vip="$VLINK_KHAREJ_IP"
-    else
-        local_vip="$VLINK_KHAREJ_IP"
-        peer_vip="$VLINK_IRAN_IP"
-    fi
-
-    echo "How should the $VLINK_IRAN_IP <-> $VLINK_KHAREJ_IP link be established?"
-    echo "  1) Auto-create virtual tunnel via GRE (recommended - IPv4 gre / IPv6 ip6gre)"
-    echo "  2) Auto-create virtual tunnel via IPIP / IP6TNL (if GRE is blocked)"
-    echo "  3) Use existing $VLINK_IRAN_IP / $VLINK_KHAREJ_IP interface (already configured on this server)"
-    read -r -p "Choose [1/2/3] (default: 1): " vmode
-    vmode="${vmode:-1}"
-
-    case "$vmode" in
-        1|2)
-            if [ "$vmode" == "1" ]; then encap="gre"; else encap="ipip"; fi
-            if [ "$role" == "1" ]; then
-                if [ "$proto" == "6" ]; then
-                    prompt_valid "Enter KHAREJ server public IPv6 (for $VLINK_IF peer): " v_ipv6 "Invalid IPv6 address."
-                else
-                    prompt_valid "Enter KHAREJ server public IPv4 (for $VLINK_IF peer): " v_ipv4 "Invalid IPv4 address."
-                fi
-            else
-                if [ "$proto" == "6" ]; then
-                    prompt_valid "Enter IRAN server public IPv6 (for $VLINK_IF peer): " v_ipv6 "Invalid IPv6 address."
-                else
-                    prompt_valid "Enter IRAN server public IPv4 (for $VLINK_IF peer): " v_ipv4 "Invalid IPv4 address."
-                fi
-            fi
-            remote_pub=$(strip_brackets "$REPLY_VALUE")
-
-            auto_local=$(detect_local_ip_for_peer "$remote_pub" "$proto")
-            if [ -n "$auto_local" ]; then
-                echo -e "Auto-detected this server's local source IP: ${cyan}$auto_local${rest}"
-                read -r -p "Press Enter to use '$auto_local' or type another local IP: " local_pub
-                local_pub="${local_pub:-$auto_local}"
-            else
-                if [ "$proto" == "6" ]; then
-                    prompt_valid "Enter THIS server's local IPv6 address: " v_ipv6 "Invalid IPv6 address."
-                else
-                    prompt_valid "Enter THIS server's local IPv4 address: " v_ipv4 "Invalid IPv4 address."
-                fi
-                local_pub=$(strip_brackets "$REPLY_VALUE")
-            fi
-
-            create_vlink_service "$role" "$proto" "$encap" "$local_pub" "$remote_pub" || {
-                echo -e "${red}Virtual tunnel setup failed. Aborting install.${rest}"
-                exit 1
-            }
-            ;;
-        3)
-            if vlink_has_ip "$local_vip"; then
-                echo -e "${green}Detected existing local IP $local_vip on this server.${rest}"
-            else
-                echo -e "${yellow}Warning: $local_vip is not currently assigned to any interface on this server.${rest}"
-                echo -e "${yellow}Make sure your existing tunnel assigns $VLINK_IRAN_IP on Iran and $VLINK_KHAREJ_IP on Kharej.${rest}"
-            fi
-            if ping -c 2 -W 2 "$peer_vip" >/dev/null 2>&1; then
-                echo -e "${green}Existing virtual peer $peer_vip is reachable!${rest}"
-            else
-                echo -e "${yellow}Cannot ping $peer_vip right now (make sure both ends of your existing tunnel are up).${rest}"
-            fi
-            ;;
-        *)
-            echo -e "${red}Invalid choice.${rest}"
-            exit 1
-            ;;
-    esac
-}
-
-# Menu 12: Standalone management for 10.0.0.1 <-> 10.0.0.2 virtual link
-manage_vlink() {
-    root_access
-    local act role proto encap remote_pub local_pub auto_local
-    echo -e "${cyan}=== Manage Virtual Local IP Tunnel ($VLINK_IRAN_IP <-> $VLINK_KHAREJ_IP) ===${rest}"
-    echo "  1) Setup / Recreate virtual tunnel ($VLINK_IF)"
-    echo "  2) Check status & ping test"
-    echo "  3) Restart $VLINK_IF"
-    echo "  4) Remove $VLINK_IF"
-    echo "  0) Back"
-    read -r -p "Choose: " act
-    case "$act" in
-        1)
-            read -r -p "Server role? (1 for Iran [$VLINK_IRAN_IP], 2 for Kharej [$VLINK_KHAREJ_IP]): " role
-            [[ "$role" == "1" || "$role" == "2" ]] || { echo "Invalid role."; return; }
-            prompt_ip_protocol
-            proto="$IP_PROTO"
-            read -r -p "Encapsulation? (1 for GRE [default], 2 for IPIP/IP6TNL): " encap
-            if [ "$encap" == "2" ]; then encap="ipip"; else encap="gre"; fi
-            if [ "$role" == "1" ]; then
-                if [ "$proto" == "6" ]; then
-                    prompt_valid "Enter KHAREJ public IPv6: " v_ipv6 "Invalid IPv6."
-                else
-                    prompt_valid "Enter KHAREJ public IPv4: " v_ipv4 "Invalid IPv4."
-                fi
-            else
-                if [ "$proto" == "6" ]; then
-                    prompt_valid "Enter IRAN public IPv6: " v_ipv6 "Invalid IPv6."
-                else
-                    prompt_valid "Enter IRAN public IPv4: " v_ipv4 "Invalid IPv4."
-                fi
-            fi
-            remote_pub=$(strip_brackets "$REPLY_VALUE")
-            auto_local=$(detect_local_ip_for_peer "$remote_pub" "$proto")
-            read -r -p "Local source IP (default: ${auto_local:-none}): " local_pub
-            local_pub="${local_pub:-$auto_local}"
-            [ -n "$local_pub" ] || { echo -e "${red}Local IP is required.${rest}"; return; }
-            create_vlink_service "$role" "$proto" "$encap" "$local_pub" "$remote_pub"
-            ;;
-        2)
-            if ip link show "$VLINK_IF" >/dev/null 2>&1; then
-                ip -4 addr show dev "$VLINK_IF"
-                if [ -f "$VLINK_CONF" ]; then
-                    # shellcheck disable=SC1090
-                    source "$VLINK_CONF"
-                    echo -e "${cyan}Pinging peer $VLINK_PEER_VIP from $VLINK_LOCAL_VIP...${rest}"
-                    ping -c 4 -W 2 -I "$VLINK_LOCAL_VIP" "$VLINK_PEER_VIP"
-                fi
-            elif vlink_has_ip "$VLINK_IRAN_IP"; then
-                echo -e "${green}Existing $VLINK_IRAN_IP detected. Pinging $VLINK_KHAREJ_IP...${rest}"
-                ping -c 4 -W 2 "$VLINK_KHAREJ_IP"
-            elif vlink_has_ip "$VLINK_KHAREJ_IP"; then
-                echo -e "${green}Existing $VLINK_KHAREJ_IP detected. Pinging $VLINK_IRAN_IP...${rest}"
-                ping -c 4 -W 2 "$VLINK_IRAN_IP"
-            else
-                echo -e "${yellow}No virtual local IP ($VLINK_IRAN_IP / $VLINK_KHAREJ_IP) is configured on this server.${rest}"
-            fi
-            ;;
-        3)
-            if [ -f "$VLINK_SERVICE" ]; then
-                $SUDO systemctl restart rtt-vlink.service && echo -e "${green}$VLINK_IF restarted.${rest}"
-            else
-                echo -e "${red}$VLINK_SERVICE is not installed.${rest}"
-            fi
-            ;;
-        4)
-            remove_vlink_service
-            ;;
-        0) return ;;
-        *) echo "Invalid option." ;;
-    esac
 }
 
 # ------------------------------------------------- kernel / MSS / hardening
@@ -886,14 +551,14 @@ write_mss_clamp() {
         echo '#!/bin/bash'
         echo "MSS=$TUNNEL_MSS"
         echo "MSS_V6=$TUNNEL_MSS_V6"
-        echo "VLINK_IF=$VLINK_IF"
-        echo "VLINK_MSS=$VLINK_MSS"
         cat <<'EOF'
-# Clamp the MSS of TCP SYN packets so tunnel traffic never needs fragmentation.
-# Loopback is skipped: Kharej -> 127.0.0.1 / ::1 keeps its large MSS.
+# Clamp the MSS of TCP SYN packets so tunnel traffic never needs fragmentation
+# (PMTU black holes are a classic cause of "connected but stalled" tunnels).
+# Loopback is skipped: Kharej -> 127.0.0.1 / ::1 traffic keeps its large MSS.
 ipt()  { timeout 15 iptables  -w "$@"; }
 ip6t() { timeout 15 ip6tables -w "$@"; }
 
+# remove rules written by older versions (they had no interface match)
 for ch in INPUT OUTPUT; do
     while ipt -t mangle -D "$ch" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$MSS" 2>/dev/null; do :; done
 done
@@ -908,18 +573,7 @@ ensure_v4 INPUT  ! -i lo
 ensure_v4 OUTPUT ! -o lo
 ensure_v4 FORWARD
 
-# Tighter MSS clamp on the virtual GRE/IPIP interface (10.0.0.1 <-> 10.0.0.2)
-if ip link show "$VLINK_IF" >/dev/null 2>&1; then
-    ipt -t mangle -C INPUT   -i "$VLINK_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$VLINK_MSS" 2>/dev/null \
-        || ipt -t mangle -A INPUT   -i "$VLINK_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$VLINK_MSS"
-    ipt -t mangle -C OUTPUT  -o "$VLINK_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$VLINK_MSS" 2>/dev/null \
-        || ipt -t mangle -A OUTPUT  -o "$VLINK_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$VLINK_MSS"
-    ipt -t mangle -C FORWARD -o "$VLINK_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$VLINK_MSS" 2>/dev/null \
-        || ipt -t mangle -A FORWARD -o "$VLINK_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$VLINK_MSS"
-    ipt -t mangle -C FORWARD -i "$VLINK_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$VLINK_MSS" 2>/dev/null \
-        || ipt -t mangle -A FORWARD -i "$VLINK_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$VLINK_MSS"
-fi
-
+# IPv6 MSS clamp (if IPv6 and ip6tables are available)
 if [ -f /proc/net/if_inet6 ] && command -v ip6tables >/dev/null 2>&1; then
     ensure_v6() {
         local chain="$1"
@@ -938,8 +592,8 @@ EOF
 
     cat <<EOF > "$MSS_CLAMP_SERVICE"
 [Unit]
-Description=RTT tunnel MSS clamp (IPv4 + IPv6 + Virtual Link)
-After=network.target rtt-vlink.service
+Description=RTT tunnel MSS clamp (IPv4 + IPv6)
+After=network.target
 
 [Service]
 Type=oneshot
@@ -993,17 +647,13 @@ apply_kernel_tuning() {
     else ct_max=131072
     fi
 
+    # Persist required modules at boot on BOTH Iran and Kharej
     mkdir -p "$(dirname "$MODULES_FILE")"
     : > "$MODULES_FILE"
     [ "$cc" == "bbr" ] && printf 'tcp_bbr\n' >> "$MODULES_FILE"
     if is_iran_role; then
         modprobe nf_conntrack 2>/dev/null
         printf 'nf_conntrack\n' >> "$MODULES_FILE"
-    fi
-    if [ -f "$VLINK_CONF" ]; then
-        local kmod
-        kmod=$(sed -n 's/^VLINK_KMOD=//p' "$VLINK_CONF")
-        [ -n "$kmod" ] && printf '%s\n' "$kmod" >> "$MODULES_FILE"
     fi
 
     if [ -e "$CT_MAX_PATH" ]; then
@@ -1018,18 +668,13 @@ net.ipv6.bindv6only = 0"
     fi
 
     cat <<EOF > "$SYSCTL_FILE"
-# RTT tunnel stability profile (v5.3) - generated by the RTT installer
+# RTT tunnel stability profile (v5.2) - generated by the RTT installer
 
 # Congestion control
 net.core.default_qdisc = $qdisc
 net.ipv4.tcp_congestion_control = $cc
 
-# Forwarding & loose reverse-path filtering (required for virtual IP 10.0.0.1 <-> 10.0.0.2)
-net.ipv4.ip_forward = 1
-net.ipv4.conf.all.rp_filter = 0
-net.ipv4.conf.default.rp_filter = 0
-
-# Buffers
+# Buffers: enough for a 100+ Mbit/s long-RTT path, small enough for tiny VPSes
 net.core.netdev_max_backlog = 10000
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
@@ -1046,10 +691,10 @@ net.ipv4.tcp_no_metrics_save = 1
 # Disable TCP FastOpen (prevents DPI drops in Iran)
 net.ipv4.tcp_fastopen = 0
 
-# Probe path MTU when ICMP is filtered
+# Probe the path MTU when ICMP is filtered (PMTU black hole => stalled tunnel)
 net.ipv4.tcp_mtu_probing = 1
 
-# Dead-connection detection
+# Dead-connection detection: silently dropped connections recover faster
 net.ipv4.tcp_retries2 = 8
 net.ipv4.tcp_keepalive_time = 60
 net.ipv4.tcp_keepalive_intvl = 10
@@ -1064,7 +709,7 @@ net.core.somaxconn = 8192
 net.ipv4.tcp_max_syn_backlog = 8192
 net.ipv4.ip_local_port_range = 10000 65535
 
-# Reordering
+# Standard reordering handling
 net.ipv4.tcp_reordering = 3
 net.ipv4.tcp_max_reordering = 300
 net.ipv4.tcp_sack = 1
@@ -1222,6 +867,7 @@ check_lbinstalled() {
 }
 
 # ------------------------------------------------- mode & IPv4/IPv6 prompts
+# Sets $TUNNEL_MODE ("multiport" | "manual")
 prompt_tunnel_mode() {
     local m
     echo -e "${cyan}Select tunnel forwarding mode:${rest}"
@@ -1236,6 +882,7 @@ prompt_tunnel_mode() {
     esac
 }
 
+# Sets $IP_PROTO ("4" | "6")
 prompt_ip_protocol() {
     local p
     echo -e "${cyan}Select tunnel connection IP version (Iran <-> Kharej):${rest}"
@@ -1253,7 +900,7 @@ prompt_ip_protocol() {
     esac
 }
 
-prompt_iran_ip() {
+prompt_iran_ip() {   # <proto: 4|6>  -> $REPLY_VALUE (brackets stripped)
     local proto="$1"
     if [ "$proto" == "6" ]; then
         prompt_valid "Please enter IRAN IPv6 address (e.g. 2a01:4f8::1): " v_ipv6 \
@@ -1267,13 +914,11 @@ prompt_iran_ip() {
 
 # -------------------------------------------------- systemd unit & verify
 write_unit() {
-    local extra_wants=""
-    [ -f "$VLINK_SERVICE" ] && extra_wants=" rtt-vlink.service"
     cat <<EOL > "$UNIT_DIR/$1"
 [Unit]
 Description=$2
-After=network-online.target rtt-vlink.service
-Wants=network-online.target${extra_wants}
+After=network-online.target
+Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
@@ -1290,6 +935,7 @@ WantedBy=multi-user.target
 EOL
 }
 
+# verify_after_install <unit> <1=Iran|2=Kharej>
 verify_after_install() {
     local svc="$1" role="$2" pid i ip port raw_ip logs
     echo -e "${cyan}===> Checking that $svc stays up...${rest}"
@@ -1297,6 +943,7 @@ verify_after_install() {
     if ! service_stable "$svc"; then
         echo -e "${red}$svc is not staying up.${rest}"
 
+        # Fallback 1: remove --ipv6 if unsupported by this RTT binary
         if grep -q -- ' --ipv6' "$UNIT_DIR/$svc"; then
             echo -e "${yellow}Retrying without --ipv6 (this RTT build may bind dual-stack automatically)...${rest}"
             set_exec_option "$svc" --ipv6 "" remove
@@ -1304,6 +951,7 @@ verify_after_install() {
             $SUDO systemctl restart "$svc"
         fi
 
+        # Fallback 2: toggle IPv6 brackets on --iran-ip if Go reports "too many colons"
         if ! service_stable "$svc" && [ "$role" == "2" ]; then
             ip=$(exec_arg "$svc" --iran-ip)
             raw_ip=$(strip_brackets "$ip")
@@ -1316,6 +964,7 @@ verify_after_install() {
             fi
         fi
 
+        # Fallback 3: remove --connection-age if unsupported
         if ! service_stable "$svc" && grep -q -- '--connection-age' "$UNIT_DIR/$svc"; then
             echo -e "${yellow}Retrying without --connection-age (this RTT build may not support it)...${rest}"
             set_exec_option "$svc" --connection-age "" remove
@@ -1356,6 +1005,7 @@ verify_after_install() {
         if [ "$(count_links "$pid" "$raw_ip" "$port")" -gt 0 ]; then
             echo -e "${green}$svc is UP: live connection to ${raw_ip}:${port}.${rest}"
         else
+            # Check if logs indicate bracket format issue even when process stayed alive
             logs=$(journalctl -u "$svc" -n 20 --no-pager 2>/dev/null)
             if v_ipv6 "$raw_ip" && [[ "$ip" != \[*\] ]] && echo "$logs" | grep -qiE 'too many colons|missing port'; then
                 echo -e "${yellow}Detected IPv6 address formatting issue in logs - retrying with [${raw_ip}]...${rest}"
@@ -1376,11 +1026,7 @@ verify_after_install() {
             echo -e "${yellow}No live connection to ${raw_ip}:${port} yet. Most common causes:${rest}"
             echo -e "${yellow}  1) the Iran side is not installed/started yet, or its firewall blocks port $port${rest}"
             echo -e "${yellow}  2) password or SNI differ between the two servers${rest}"
-            if [ "$raw_ip" == "$VLINK_IRAN_IP" ]; then
-                echo -e "${yellow}  3) virtual link $VLINK_KHAREJ_IP <-> $VLINK_IRAN_IP is not up on both servers (check menu 12)${rest}"
-            else
-                echo -e "${yellow}  3) IPv6/IPv4 routing between Iran and Kharej is blocked${rest}"
-            fi
+            echo -e "${yellow}  3) IPv6 routing between Iran and Kharej is blocked or not configured${rest}"
             echo -e "${yellow}  4) the SNI domain cannot be resolved (menu 9 shows it)${rest}"
             echo -e "${yellow}Logs: journalctl -u $svc -n 50${rest}"
         fi
@@ -1388,11 +1034,8 @@ verify_after_install() {
 }
 
 show_peer_reminder() {
-    local role="$1" proto="$2" use_vip="${3:-0}" addrs
-    if [ "$use_vip" == "1" ]; then
-        echo -e "${cyan}Virtual Local IP mode is ACTIVE: Iran=${green}$VLINK_IRAN_IP${cyan} <-> Kharej=${green}$VLINK_KHAREJ_IP${rest}"
-        echo -e "${yellow}Make sure you also enable Virtual Local IP mode (10.0.0.1 <-> 10.0.0.2) with the SAME encapsulation on the OTHER server.${rest}"
-    elif [ "$role" == "1" ] && [ "$proto" == "6" ]; then
+    local role="$1" proto="$2" addrs
+    if [ "$role" == "1" ] && [ "$proto" == "6" ]; then
         addrs=$(server_ipv6_addrs | tr '\n' ' ')
         if [ -n "$addrs" ]; then
             echo -e "${cyan}Use this Iran IPv6 on your Kharej server: ${green}${addrs}${rest}"
@@ -1402,11 +1045,13 @@ show_peer_reminder() {
 }
 
 # ------------------------------------------------------------- install flows
+# Unified installer for both Default preset (preset=default) and Advanced (preset=advanced)
+# Supports: Multiport + Manual Port Forwarding, IPv4 + IPv6
 run_tunnel_install() {
-    local preset="$1"
+    local preset="$1"    # default | advanced
     local server_choice sni password server_ip target_ip="127.0.0.1"
     local use_fake ratio noise_flag="" port_spec item iran_p local_p
-    local created_units=() svc ssh_list vip_tag=""
+    local created_units=() svc ssh_list
 
     root_access
     check_dependencies
@@ -1429,10 +1074,6 @@ run_tunnel_install() {
         *) echo "Invalid choice. Please enter '1' or '2'."; exit 1 ;;
     esac
 
-    # Ask whether to route Iran <-> Kharej tunnel traffic via virtual IPs 10.0.0.1 <-> 10.0.0.2
-    prompt_virtual_ip_mode "$server_choice" "$IP_PROTO"
-    [ "$USE_VIRTUAL_IP" -eq 1 ] && vip_tag=", VirtualIP 10.0.0.1-2"
-
     if [ "$preset" == "default" ]; then
         sni="$DEFAULT_SNI"
         password="$DEFAULT_PASSWORD"
@@ -1447,18 +1088,13 @@ run_tunnel_install() {
 
     check_sni_dns "$sni"
     prompt_keep_ufw
-    compute_common_flags "$IP_PROTO" "$USE_VIRTUAL_IP"
+    compute_common_flags "$IP_PROTO"
 
     if [ "$TUNNEL_MODE" == "multiport" ]; then
         # ------------------------ MULTIPORT MODE ------------------------
         if [ "$server_choice" == "2" ]; then
-            if [ "$USE_VIRTUAL_IP" -eq 1 ]; then
-                server_ip="$VLINK_IRAN_IP"
-                echo -e "${cyan}Using Iran Virtual IP: ${green}$server_ip${cyan} (via local $VLINK_KHAREJ_IP)${rest}"
-            else
-                prompt_iran_ip "$IP_PROTO"
-                server_ip="$REPLY_VALUE"
-            fi
+            prompt_iran_ip "$IP_PROTO"
+            server_ip="$REPLY_VALUE"
             if [ "$preset" == "advanced" ]; then
                 prompt_valid "Enter Kharej local target IP (default: 127.0.0.1, or ::1): " v_host \
                     "Invalid IP / hostname." "127.0.0.1"
@@ -1492,19 +1128,14 @@ run_tunnel_install() {
             open_firewalld_range "$LPORT_RANGE"
         fi
 
-        write_unit tunnel.service "RTT Tunnel Service (${preset}, IPv${IP_PROTO}, Multiport${vip_tag})" "$INSTALL_DIR/RTT $arguments"
+        write_unit tunnel.service "RTT Tunnel Service (${preset}, IPv${IP_PROTO}, Multiport)" "$INSTALL_DIR/RTT $arguments"
         created_units+=("tunnel.service")
 
     else
         # ---------------------- MANUAL PORT MODE ------------------------
         if [ "$server_choice" == "2" ]; then
-            if [ "$USE_VIRTUAL_IP" -eq 1 ]; then
-                server_ip="$VLINK_IRAN_IP"
-                echo -e "${cyan}Using Iran Virtual IP: ${green}$server_ip${cyan} (via local $VLINK_KHAREJ_IP)${rest}"
-            else
-                prompt_iran_ip "$IP_PROTO"
-                server_ip="$REPLY_VALUE"
-            fi
+            prompt_iran_ip "$IP_PROTO"
+            server_ip="$REPLY_VALUE"
             if [ "$preset" == "advanced" ]; then
                 prompt_valid "Enter Kharej target IP (default: 127.0.0.1, or ::1): " v_host \
                     "Invalid IP / hostname." "127.0.0.1"
@@ -1531,7 +1162,7 @@ run_tunnel_install() {
                 fi
                 check_iran_reachable "$server_ip" "$iran_p"
                 arguments="--kharej --iran-ip:$server_ip --iran-port:$iran_p --toip:$target_ip --toport:$local_p --password:$password --sni:$sni$IPV6_FLAG$KEEP_UFW_FLAG$KEEP_OS_LIMIT_FLAG$CONN_AGE_FLAG"
-                write_unit "$svc" "RTT Manual Port Tunnel (IPv${IP_PROTO}${vip_tag}, Iran:${iran_p} -> ${target_ip}:${local_p})" "$INSTALL_DIR/RTT $arguments"
+                write_unit "$svc" "RTT Manual Port Tunnel (IPv${IP_PROTO}, Iran:${iran_p} -> ${target_ip}:${local_p})" "$INSTALL_DIR/RTT $arguments"
                 created_units+=("$svc")
             done
         else
@@ -1563,7 +1194,7 @@ run_tunnel_install() {
                     echo -e "${yellow}$svc already exists and will be updated.${rest}"
                 fi
                 arguments="--iran --lport:$iran_p --sni:$sni --password:$password$IPV6_FLAG$noise_flag$KEEP_UFW_FLAG$KEEP_OS_LIMIT_FLAG$CONN_AGE_FLAG"
-                write_unit "$svc" "RTT Manual Port Tunnel (IPv${IP_PROTO}${vip_tag}, Port ${iran_p})" "$INSTALL_DIR/RTT $arguments"
+                write_unit "$svc" "RTT Manual Port Tunnel (IPv${IP_PROTO}, Port ${iran_p})" "$INSTALL_DIR/RTT $arguments"
                 open_ufw_range "$iran_p"
                 open_firewalld_range "$iran_p"
                 created_units+=("$svc")
@@ -1591,10 +1222,10 @@ run_tunnel_install() {
     done
 
     if [ "$preset" == "default" ]; then
-        echo -e "${yellow}Preset: Default (RTT)   Mode: $TUNNEL_MODE   IPv${IP_PROTO}${vip_tag}   SNI: $DEFAULT_SNI   Password: $DEFAULT_PASSWORD${rest}"
+        echo -e "${yellow}Preset: Default (RTT)   Mode: $TUNNEL_MODE   IPv${IP_PROTO}   SNI: $DEFAULT_SNI   Password: $DEFAULT_PASSWORD${rest}"
         echo -e "${red}Security note: default password/SNI are NOT secret. Once confirmed working (menu 9), change the password with menu 20.${rest}"
     fi
-    show_peer_reminder "$server_choice" "$IP_PROTO" "$USE_VIRTUAL_IP"
+    show_peer_reminder "$server_choice" "$IP_PROTO"
 }
 
 install_default() { run_tunnel_install default; }
@@ -1610,25 +1241,18 @@ configure_arguments2() {
         *) echo "Invalid choice. Please enter '1' or '2'."; exit 1 ;;
     esac
 
-    prompt_virtual_ip_mode "$server_choice" "$IP_PROTO"
-
     prompt_valid "Please enter SNI (default: sheypoor.com): " v_sni \
         "Invalid SNI - use a plain domain such as sheypoor.com" "sheypoor.com"
     sni="$REPLY_VALUE"
     check_sni_dns "$sni"
 
     prompt_keep_ufw
-    compute_common_flags "$IP_PROTO" "$USE_VIRTUAL_IP"
+    compute_common_flags "$IP_PROTO"
 
     if [ "$server_choice" == "2" ]; then
         read -r -p "Is this your main server (VPN server)? (yes/no): " is_main_server
-        if [ "$USE_VIRTUAL_IP" -eq 1 ]; then
-            server_ip="$VLINK_IRAN_IP"
-            echo -e "${cyan}Using Iran Virtual IP: ${green}$server_ip${cyan} (via local $VLINK_KHAREJ_IP)${rest}"
-        else
-            prompt_iran_ip "$IP_PROTO"
-            server_ip="$REPLY_VALUE"
-        fi
+        prompt_iran_ip "$IP_PROTO"
+        server_ip="$REPLY_VALUE"
         prompt_valid "Please enter password: " v_pass "$PASS_HINT"
         password="$REPLY_VALUE"
         check_iran_reachable "$server_ip" 443
@@ -1690,7 +1314,7 @@ load-balancer() {
 
     $SUDO systemctl restart lbtunnel.service
     verify_after_install lbtunnel.service "$server_choice"
-    show_peer_reminder "$server_choice" "$IP_PROTO" "$USE_VIRTUAL_IP"
+    show_peer_reminder "$server_choice" "$IP_PROTO"
 }
 
 install_custom() {
@@ -1731,7 +1355,7 @@ set_exec_option() {
     rm -f "$tmp"
 }
 
-apply_exec_change() {
+apply_exec_change() {   # <unit> <--option> <value|""> <set|remove>
     local svc="$1" path="$UNIT_DIR/$1" bak
     mkdir -p "$BACKUP_DIR"
     bak="$BACKUP_DIR/$svc.prev"
@@ -1816,7 +1440,7 @@ apply_all_fixes() {
         echo -e "${red}No RTT service installed - use option 1 (or 6) first.${rest}"
         return
     fi
-    echo -e "${cyan}===> 1/3 Kernel profile, IPv4/IPv6/VirtualLink MSS clamp, service hardening${rest}"
+    echo -e "${cyan}===> 1/3 Kernel profile, IPv4/IPv6 MSS clamp, service hardening${rest}"
     apply_kernel_tuning
     echo -e "${cyan}===> 2/3 Watchdog${rest}"
     install_watchdog
@@ -1883,7 +1507,7 @@ change_service_option() {
 
 change_sni()      { change_service_option --sni "SNI" v_sni "Invalid SNI - use a plain domain such as sheypoor.com" dns; }
 change_password() { change_service_option --password "password" v_pass "$PASS_HINT"; }
-change_iran_ip()  { change_service_option --iran-ip "IRAN IP (IPv4, IPv6, or 10.0.0.1)" v_host "Invalid IPv4 / IPv6 / hostname."; }
+change_iran_ip()  { change_service_option --iran-ip "IRAN IP (IPv4 or IPv6)" v_host "Invalid IPv4 / IPv6 / hostname."; }
 
 # ----------------------------------------------------- diagnostics and logs
 diagnose() {
@@ -1893,49 +1517,13 @@ diagnose() {
     mapfile -t svcs < <(list_rtt_services)
 
     echo -e "${cyan}=============== RTT diagnostics ($(date '+%F %T')) ===============${rest}"
+    if [ ${#svcs[@]} -eq 0 ]; then
+        echo -e "${red}No RTT service is installed on this server.${rest}"
+        return
+    fi
     v=$(rtt_version)
     echo "RTT binary  : ${v:-unknown}    watchdog timer: $(systemctl is-active rtt-watchdog.timer 2>/dev/null)"
     echo "Server IPv6 : $(server_ipv6_addrs | tr '\n' ' ' | sed 's/ $//'; [ -z "$(server_ipv6_addrs)" ] && echo 'none')"
-
-    # Virtual Local IP status
-    if [ -f "$VLINK_SERVICE" ] || vlink_has_ip "$VLINK_IRAN_IP" || vlink_has_ip "$VLINK_KHAREJ_IP"; then
-        echo -e "\n${yellow}--- Virtual Local IP Link ($VLINK_IRAN_IP <-> $VLINK_KHAREJ_IP) ---${rest}"
-        if [ -f "$VLINK_SERVICE" ]; then
-            echo "Service     : $(systemctl is-active rtt-vlink.service 2>/dev/null) / enabled: $(systemctl is-enabled rtt-vlink.service 2>/dev/null)"
-        fi
-        if ip link show "$VLINK_IF" >/dev/null 2>&1; then
-            echo "Interface   : $VLINK_IF ($(ip -4 -o addr show dev "$VLINK_IF" 2>/dev/null | awk '{print $4}' | tr '\n' ' '))"
-        fi
-        if [ -f "$VLINK_CONF" ]; then
-            # shellcheck disable=SC1090
-            source "$VLINK_CONF"
-            echo "Encap/Outer : $VLINK_ENCAP (IPv$VLINK_PROTO)  $VLINK_LOCAL_PUB <-> $VLINK_REMOTE_PUB"
-            if ping -c 2 -W 2 -I "$VLINK_LOCAL_VIP" "$VLINK_PEER_VIP" >/dev/null 2>&1; then
-                local rtt_ms
-                rtt_ms=$(ping -c 2 -W 2 -I "$VLINK_LOCAL_VIP" "$VLINK_PEER_VIP" 2>/dev/null | awk -F'/' 'END{print $5}')
-                echo -e "Virtual Ping: ${green}$VLINK_LOCAL_VIP -> $VLINK_PEER_VIP OK (avg ${rtt_ms:-?} ms)${rest}"
-            else
-                echo -e "Virtual Ping: ${red}$VLINK_LOCAL_VIP -> $VLINK_PEER_VIP FAILED${rest}  <-- check menu 12 on both servers"
-            fi
-        elif vlink_has_ip "$VLINK_IRAN_IP"; then
-            if ping -c 2 -W 2 "$VLINK_KHAREJ_IP" >/dev/null 2>&1; then
-                echo -e "Virtual Ping: ${green}$VLINK_IRAN_IP -> $VLINK_KHAREJ_IP OK${rest}"
-            else
-                echo -e "Virtual Ping: ${red}$VLINK_IRAN_IP -> $VLINK_KHAREJ_IP FAILED${rest}"
-            fi
-        elif vlink_has_ip "$VLINK_KHAREJ_IP"; then
-            if ping -c 2 -W 2 "$VLINK_IRAN_IP" >/dev/null 2>&1; then
-                echo -e "Virtual Ping: ${green}$VLINK_KHAREJ_IP -> $VLINK_IRAN_IP OK${rest}"
-            else
-                echo -e "Virtual Ping: ${red}$VLINK_KHAREJ_IP -> $VLINK_IRAN_IP FAILED${rest}"
-            fi
-        fi
-    fi
-
-    if [ ${#svcs[@]} -eq 0 ]; then
-        echo -e "\n${red}No RTT service is installed on this server.${rest}"
-        return
-    fi
 
     for svc in "${svcs[@]}"; do
         role=$(service_role "$svc")
@@ -1978,7 +1566,7 @@ diagnose() {
                 if tcp_probe "$raw_ip" "$port"; then
                     echo -e "Iran ${raw_ip}:${port} : ${green}reachable${rest}"
                 else
-                    echo -e "Iran ${raw_ip}:${port} : ${red}NOT reachable${rest}  (Iran down? firewall? virtual link down?)"
+                    echo -e "Iran ${raw_ip}:${port} : ${red}NOT reachable${rest}  (Iran down? firewall? wrong IP/IPv6?)"
                 fi
                 if [ "$pid" -gt 0 ]; then
                     links=$(count_links "$pid" "$raw_ip" "$port")
@@ -2016,14 +1604,11 @@ diagnose() {
         echo "Conntrack          : $(cat /proc/sys/net/netfilter/nf_conntrack_count) / $(cat "$CT_MAX_PATH" 2>/dev/null)"
     fi
     echo "MSS clamp (IPv4)   : $(iptables -t mangle -S 2>/dev/null | grep -c -- "--set-mss $TUNNEL_MSS")   (expected 3)"
-    if ip link show "$VLINK_IF" >/dev/null 2>&1; then
-        echo "MSS clamp (VLink)  : $(iptables -t mangle -S 2>/dev/null | grep -c -- "--set-mss $VLINK_MSS")   (expected 4)"
-    fi
     if [ -f /proc/net/if_inet6 ] && command -v ip6tables >/dev/null 2>&1; then
         v6_mss=$(ip6tables -t mangle -S 2>/dev/null | grep -c -- "--set-mss $TUNNEL_MSS_V6")
         echo "MSS clamp (IPv6)   : $v6_mss   (expected 3)"
     fi
-    echo -e "\n${cyan}If the tunnel is DOWN: check Virtual Ping (if enabled), compare password + SNI + port(s) on both servers, then run menu 8 on BOTH servers.${rest}"
+    echo -e "\n${cyan}If the tunnel is DOWN: compare password + SNI + port(s) on both servers (menus 19/20), make sure Iran firewall allows the port, then run menu 8 on BOTH servers.${rest}"
 }
 
 show_logs() {
@@ -2040,20 +1625,17 @@ show_logs() {
 # ------------------------------------------------------------------ watchdog
 install_watchdog() {
     root_access
-    echo -e "${cyan}===> Installing the connection watchdog (v6.1 - IPv4/IPv6 + Manual Ports + Virtual IP)...${rest}"
+    echo -e "${cyan}===> Installing the connection watchdog (v6 - IPv4/IPv6 + Manual Ports)...${rest}"
     mkdir -p "$STATE_DIR" "$MANUAL_DIR"
 
     cat <<'WDEOF' > "$WATCHDOG_SCRIPT"
 #!/bin/bash
-# RTT watchdog v6.1 - conservative self-healing for all RTT services & rtt-vlink0.
+# RTT watchdog v6 - conservative self-healing for all RTT services (IPv4/IPv6 + manual ports).
 
 UNIT_DIR="/etc/systemd/system"
 STATE_DIR="/var/lib/rtt-watchdog"
 MANUAL_DIR="/run/rtt-watchdog"
 MSS_CLAMP_SCRIPT="/usr/local/sbin/rtt-mss-clamp.sh"
-VLINK_IF="rtt-vlink0"
-VLINK_SERVICE="/etc/systemd/system/rtt-vlink.service"
-VLINK_CONF="/var/lib/rtt-watchdog/vlink.conf"
 MIN_RESTART_GAP=120
 SETTLE_TIME=45
 LINK_FAIL_LIMIT=5
@@ -2109,18 +1691,7 @@ restart_service() {
     echo "$now" > "$last_file"
 }
 
-ensure_vlink() {
-    [ -f "$VLINK_SERVICE" ] || return
-    systemctl is-enabled --quiet rtt-vlink.service 2>/dev/null || return
-    local expected_ip=""
-    [ -f "$VLINK_CONF" ] && expected_ip=$(sed -n 's/^VLINK_LOCAL_VIP=//p' "$VLINK_CONF")
-    if ! ip link show "$VLINK_IF" >/dev/null 2>&1 \
-        || { [ -n "$expected_ip" ] && ! ip -4 -o addr show dev "$VLINK_IF" 2>/dev/null | grep -q "${expected_ip}/"; }; then
-        log "Virtual interface $VLINK_IF is missing or lost IP ($expected_ip) - restoring rtt-vlink.service."
-        systemctl restart rtt-vlink.service 2>/dev/null
-    fi
-}
-
+# established sockets of <pid> towards peer <ip_or_host>:<port> (IPv4, IPv6, hostname)
 count_links() {
     local pid="$1" raw_ip port="$3" target
     raw_ip=$(strip_brackets "$2")
@@ -2221,19 +1792,13 @@ check_service() {
 ensure_mss_clamp() {
     [ -x "$MSS_CLAMP_SCRIPT" ] || return
     command -v iptables > /dev/null 2>&1 || return
-    local mss mss6 vmss n n6 nv need=0 n2 now last
+    local mss mss6 n n6 need=0 n2 now last
     mss=$(sed -n 's/^MSS=//p' "$MSS_CLAMP_SCRIPT" | head -n1)
     mss6=$(sed -n 's/^MSS_V6=//p' "$MSS_CLAMP_SCRIPT" | head -n1)
-    vmss=$(sed -n 's/^VLINK_MSS=//p' "$MSS_CLAMP_SCRIPT" | head -n1)
     [[ "$mss" =~ ^[0-9]+$ ]] || return
 
     n=$(timeout 10 iptables -w -t mangle -S 2>/dev/null | grep -c -- "--set-mss $mss")
     [ "${n:-0}" -lt 3 ] && need=1
-
-    if [ -n "$vmss" ] && ip link show "$VLINK_IF" >/dev/null 2>&1; then
-        nv=$(timeout 10 iptables -w -t mangle -S 2>/dev/null | grep -c -- "--set-mss $vmss")
-        [ "${nv:-0}" -lt 4 ] && need=1
-    fi
 
     if [ -n "$mss6" ] && [ -f /proc/net/if_inet6 ] && command -v ip6tables >/dev/null 2>&1; then
         n6=$(timeout 10 ip6tables -w -t mangle -S 2>/dev/null | grep -c -- "--set-mss $mss6")
@@ -2245,7 +1810,7 @@ ensure_mss_clamp() {
     "$MSS_CLAMP_SCRIPT" > /dev/null 2>&1
     n2=$(timeout 10 iptables -w -t mangle -S 2>/dev/null | grep -c -- "--set-mss $mss")
     if [ "${n2:-0}" -ge 3 ]; then
-        log "MSS clamp rules (IPv4/IPv6/VLink) were missing - re-applied."
+        log "MSS clamp rules (IPv4/IPv6) were missing - re-applied."
         rm -f "$STATE_DIR/mss.fail"
     else
         now=$(date +%s)
@@ -2257,8 +1822,6 @@ ensure_mss_clamp() {
         fi
     fi
 }
-
-ensure_vlink
 
 found=0
 for svc in tunnel.service lbtunnel.service custom_tunnel.service; do
@@ -2304,7 +1867,7 @@ EOF
 
     $SUDO systemctl daemon-reload
     $SUDO systemctl enable --now rtt-watchdog.timer > /dev/null 2>&1
-    echo -e "${green}Watchdog v6.1 installed (monitors RTT services, IPv4/IPv6, Manual Ports & Virtual Link).${rest}"
+    echo -e "${green}Watchdog v6 installed (checks every 60s; supports IPv4, IPv6, Multiport & Manual Ports).${rest}"
 }
 
 uninstall_watchdog() {
@@ -2322,7 +1885,7 @@ show_watchdog_log() {
 
 # -------------------------------------------------- start / stop / status
 check_tunnel_status() {
-    local svc p vip_ip=""
+    local svc p
     if [ -f "$UNIT_DIR/tunnel.service" ]; then
         if $SUDO systemctl is-active --quiet tunnel.service; then
             echo -e "${yellow}Multiport is: ${green}[running OK]${rest}"
@@ -2343,15 +1906,6 @@ check_tunnel_status() {
             echo -e "${yellow}Manual port ${p} is:${red} [Not running]${rest}"
         fi
     done < <(list_manual_port_services)
-
-    if ip link show "$VLINK_IF" >/dev/null 2>&1; then
-        vip_ip=$(ip -4 -o addr show dev "$VLINK_IF" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)
-        echo -e "${yellow}Virtual IP ($VLINK_IF): ${green}[UP - ${vip_ip:-no ip}]${rest}"
-    elif vlink_has_ip "$VLINK_IRAN_IP"; then
-        echo -e "${yellow}Virtual IP (external): ${green}[UP - $VLINK_IRAN_IP]${rest}"
-    elif vlink_has_ip "$VLINK_KHAREJ_IP"; then
-        echo -e "${yellow}Virtual IP (external): ${green}[UP - $VLINK_KHAREJ_IP]${rest}"
-    fi
 }
 
 check_lb_tunnel_status() {
@@ -2368,7 +1922,6 @@ check_lb_tunnel_status() {
 
 start_tunnel() {
     local svc found=0
-    [ -f "$VLINK_SERVICE" ] && $SUDO systemctl restart rtt-vlink.service 2>/dev/null
     if [ -f "$UNIT_DIR/tunnel.service" ]; then
         found=1
         rm -f "$MANUAL_DIR/tunnel.service.manual_stop"
@@ -2403,7 +1956,6 @@ stop_tunnel() {
 }
 
 start_lb_tunnel() {
-    [ -f "$VLINK_SERVICE" ] && $SUDO systemctl restart rtt-vlink.service 2>/dev/null
     rm -f "$MANUAL_DIR/lbtunnel.service.manual_stop"
     $SUDO systemctl restart lbtunnel.service
     check_lb_tunnel_status
@@ -2417,7 +1969,7 @@ stop_lb_tunnel() {
 }
 
 # ---------------------------------------------------------------- uninstall
-remove_rtt_service() {
+remove_rtt_service() {   # <unit>
     local svc="$1"
     $SUDO systemctl stop "$svc" 2>/dev/null
     $SUDO systemctl disable "$svc" 2>/dev/null
@@ -2429,7 +1981,8 @@ remove_rtt_service() {
     $SUDO systemctl reset-failed 2>/dev/null
 }
 
-nat_leftover_hint() {
+# Only applies when lport is a multiport range (contains '-'), never single manual ports
+nat_leftover_hint() {   # <lport range a-b>
     [[ "$1" == *-* ]] || return 0
     local pat="${1/-/:}"
     if iptables -t nat -S 2>/dev/null | grep -Eq -- "--dports? $pat"; then
@@ -2458,9 +2011,6 @@ lb_uninstall() {
     [ "$role" == "iran" ] && nat_leftover_hint "$lport"
     if ! other_rtt_services_installed "lbtunnel.service"; then
         $SUDO rm -f "$INSTALL_DIR/RTT" "$INSTALL_DIR/install.sh" 2>/dev/null
-        if [ -f "$VLINK_SERVICE" ] && confirm "Also remove Virtual Local IP tunnel ($VLINK_IF)?"; then
-            remove_vlink_service
-        fi
     fi
     echo "Uninstallation completed successfully."
 }
@@ -2516,9 +2066,6 @@ uninstall() {
 
     if [ -z "$(list_rtt_services)" ]; then
         $SUDO rm -f "$INSTALL_DIR/RTT" "$INSTALL_DIR/install.sh" 2>/dev/null
-        if [ -f "$VLINK_SERVICE" ] && confirm "Also remove Virtual Local IP tunnel ($VLINK_IF)?"; then
-            remove_vlink_service
-        fi
     fi
     echo "Uninstallation completed successfully."
 }
@@ -2564,30 +2111,29 @@ main() {
     version=$(rtt_version)
 
     clear
-    echo -e "${cyan}Radkesvat Fixed By Parham Pahlean (v5.3 Virtual IP + IPv6 + Manual Port)${rest}"
+    echo -e "${cyan}Radkesvat Fixed By Parham Pahlean (v5.2 IPv6 + Manual Port + Anti-Drop)${rest}"
     echo -e "IPv4: ${cyan}${myip:-none}${rest}   IPv6: ${cyan}${myip6:-none}${rest}   RTT version: ${cyan}${version:-not installed}${rest}"
     echo -e "${yellow}******************************${rest}"
     check_tunnel_status
     check_lb_tunnel_status
     echo -e "${yellow}******************************${rest}"
-    echo -e "${green}1) Install Tunnel (Default - Multiport/Manual, IPv4/IPv6, Virtual IP 10.0.0.1-2)${rest}"
+    echo -e "${green}1) Install Tunnel (Default - Multiport or Manual Port, IPv4/IPv6)${rest}"
     echo -e "${red}2) Uninstall Tunnel (Multiport / Manual Port)${rest}"
     echo "3) Start Tunnel(s)"
     echo "4) Stop Tunnel(s)"
     echo "5) Check Status"
     echo -e "${yellow} ----------------------------${rest}"
-    echo -e "${green}6) Install Load-balancer (IPv4/IPv6 + Virtual IP)${rest}"
+    echo -e "${green}6) Install Load-balancer (IPv4/IPv6)${rest}"
     echo -e "${red}7) Uninstall Load-balancer${rest}"
     echo -e "${yellow} ----------------------------${rest}"
     echo -e "${green}8) Apply ALL stability fixes to the installed tunnel (recommended)${rest}"
-    echo -e "${cyan}9) Diagnose connection (links, virtual ping, DNS, kernel, logs)${rest}"
+    echo -e "${cyan}9) Diagnose connection (links, DNS, kernel, logs)${rest}"
     echo "10) Show tunnel logs"
     echo -e "${green}11) Install Tunnel (Advanced - custom SNI, password, target IP)${rest}"
-    echo -e "${cyan}12) Manage Virtual Local IP Tunnel (10.0.0.1 <-> 10.0.0.2)${rest}"
     echo -e "${purple}18) Re-apply kernel / MSS / service-hardening profile only${rest}"
     echo -e "${cyan}19) Change Tunnel SNI${rest}"
     echo -e "${cyan}20) Change tunnel password${rest}"
-    echo -e "${cyan}21) Change IRAN IP (Kharej only - IPv4/IPv6/10.0.0.1)${rest}"
+    echo -e "${cyan}21) Change IRAN IP (Kharej only - IPv4/IPv6)${rest}"
     echo -e "${cyan}22) Set --connection-age (anti-drop switch)${rest}"
     echo -e "${green}24) Reinstall fixed watchdog${rest}"
     echo -e "${cyan}25) Show watchdog log${rest}"
@@ -2609,7 +2155,6 @@ main() {
         9) diagnose ;;
         10) show_logs ;;
         11) install ;;
-        12) manage_vlink ;;
         18) root_access; apply_kernel_tuning ;;
         19) change_sni ;;
         20) change_password ;;
