@@ -45,6 +45,8 @@
 #       - Fixed change_service_option() warning when services use different values.
 #       - Fixed IPv6 sysctl check for default/interface disable_ipv6 and kernel boot flag.
 #       - Fixed clean, gap-free menu numbering with matching cross-references.
+#   * Custom RTT v7.1 binary source:
+#       - Downloads and verifies direct zip archives for amd64/arm64 (no install.sh).
 # =========================================================================
 
 #colors
@@ -64,8 +66,9 @@ TUNNEL_MSS_V6=1200
 CONN_AGE=4800
 DEFAULT_SNI="samsung.com"
 DEFAULT_PASSWORD="123"
-RTT_INSTALLER_URL="https://raw.githubusercontent.com/radkesvat/ReverseTlsTunnel/master/scripts/install.sh"
-RTT_LATEST_API="https://api.github.com/repos/radkesvat/ReverseTlsTunnel/releases/latest"
+RTT_BINARY_VERSION="7.1"
+RTT_AMD64_URL="https://github.com/user-attachments/files/36889526/v7.1_linux_amd64.zip"
+RTT_ARM64_URL="https://github.com/user-attachments/files/36889528/v7.1_linux_arm64.zip"
 
 STATE_DIR="/var/lib/rtt-tunnel"
 BACKUP_DIR="$STATE_DIR/backup"
@@ -1151,86 +1154,91 @@ restart_previous_rtt_services() {
     ACTIVE_BEFORE_UPDATE=()
 }
 
-# Stages install.sh in a temp dir so live tunnels keep running if GitHub is unreachable.
+rtt_download_url() {
+    local arch
+    arch=$(uname -m 2>/dev/null)
+    case "$arch" in
+        x86_64|amd64)
+            printf '%s\n' "$RTT_AMD64_URL"
+            ;;
+        aarch64|arm64)
+            printf '%s\n' "$RTT_ARM64_URL"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# Downloads and verifies the arch-matched RTT zip in a temp staging dir
+# so live tunnels keep running if GitHub is unreachable or the archive is invalid.
 install_rtt() {
-    local rc=0 had_bak=0 tmp_dir hardcodes_root=0
-    tmp_dir=$(mktemp -d /tmp/rtt-install.XXXXXX) || { echo -e "${red}Cannot create temp directory.${rest}"; return 1; }
-
-    if ! wget --timeout=20 --tries=3 "$RTT_INSTALLER_URL" -O "$tmp_dir/install.sh"; then
-        echo -e "${red}Failed to download install.sh (is GitHub reachable from this server?).${rest}"
-        rm -rf "$tmp_dir"
+    local rc=0 had_bak=0 tmp_dir zip_url zip_path bin_path magic
+    zip_url=$(rtt_download_url) || {
+        echo -e "${red}Unsupported CPU architecture: $(uname -m 2>/dev/null). Only amd64 (x86_64) and arm64 (aarch64) are supported.${rest}"
         return 1
-    fi
-    chmod +x "$tmp_dir/install.sh"
+    }
 
-    if grep -q "$INSTALL_DIR/RTT" "$tmp_dir/install.sh" 2>/dev/null; then
-        hardcodes_root=1
-    fi
+    tmp_dir=$(mktemp -d /tmp/rtt-install.XXXXXX) || { echo -e "${red}Cannot create temp directory.${rest}"; return 1; }
+    zip_path="$tmp_dir/rtt.zip"
 
-    if [ "$hardcodes_root" -eq 0 ]; then
-        # Stage safely without stopping running tunnels first
-        echo -e "${cyan}===> Downloading RTT binary in staging dir (live tunnels stay up)...${rest}"
-        if ! (cd "$tmp_dir" && timeout 90 bash "$tmp_dir/install.sh"); then
-            echo -e "${red}install.sh failed or timed out.${rest}"
+    echo -e "${cyan}===> Downloading RTT v${RTT_BINARY_VERSION} ($(uname -m)) in staging dir (live tunnels stay up)...${rest}"
+    if ! wget --timeout=30 --tries=3 "$zip_url" -O "$zip_path"; then
+        echo -e "${yellow}wget failed - retrying with curl...${rest}"
+        if ! curl -fSL --connect-timeout 20 --max-time 120 --retry 2 -o "$zip_path" "$zip_url"; then
+            echo -e "${red}Failed to download RTT archive from $zip_url.${rest}"
             rm -rf "$tmp_dir"
             return 1
         fi
-        if [ -s "$tmp_dir/RTT" ]; then
-            chmod +x "$tmp_dir/RTT"
-            stop_all_rtt_services
-            if [ -s "$INSTALL_DIR/RTT" ]; then
-                cp -p "$INSTALL_DIR/RTT" "$INSTALL_DIR/RTT.bak" 2>/dev/null && had_bak=1
-            fi
-            if mv -f "$tmp_dir/RTT" "$INSTALL_DIR/RTT"; then
-                chmod +x "$INSTALL_DIR/RTT"
-                rm -f "$INSTALL_DIR/RTT.bak"
-            else
-                echo -e "${red}Failed to install new RTT binary into $INSTALL_DIR.${rest}"
-                if [ "$had_bak" -eq 1 ] && [ -s "$INSTALL_DIR/RTT.bak" ]; then
-                    mv -f "$INSTALL_DIR/RTT.bak" "$INSTALL_DIR/RTT"
-                    chmod +x "$INSTALL_DIR/RTT"
-                fi
-                rc=1
-            fi
-            restart_previous_rtt_services
-            rm -rf "$tmp_dir"
-            return $rc
-        fi
-        # Fallback if install.sh placed RTT elsewhere (e.g. $INSTALL_DIR/RTT anyway)
-        if [ -s "$INSTALL_DIR/RTT" ]; then
-            chmod +x "$INSTALL_DIR/RTT"
-            rm -rf "$tmp_dir"
-            return 0
-        fi
-        echo -e "${red}RTT binary missing or empty after install.${rest}"
+    fi
+
+    if [ ! -s "$zip_path" ] || ! unzip -t "$zip_path" >/dev/null 2>&1; then
+        echo -e "${red}Downloaded RTT archive is empty or corrupted.${rest}"
         rm -rf "$tmp_dir"
         return 1
-    else
-        # install.sh writes directly to $INSTALL_DIR/RTT: stop first to avoid Text file busy
-        stop_all_rtt_services
-        if [ -s "$INSTALL_DIR/RTT" ]; then
-            cp -p "$INSTALL_DIR/RTT" "$INSTALL_DIR/RTT.bak" 2>/dev/null && had_bak=1
-        fi
-        if ! (cd "$INSTALL_DIR" && timeout 90 bash "$tmp_dir/install.sh"); then
-            echo -e "${red}install.sh failed or timed out.${rest}"
-            rc=1
-        fi
-        if [ -s "$INSTALL_DIR/RTT" ] && [ "$rc" -eq 0 ]; then
-            chmod +x "$INSTALL_DIR/RTT"
-            rm -f "$INSTALL_DIR/RTT.bak"
-        else
-            echo -e "${red}RTT binary missing or install failed.${rest}"
-            if [ "$had_bak" -eq 1 ] && [ -s "$INSTALL_DIR/RTT.bak" ]; then
-                mv -f "$INSTALL_DIR/RTT.bak" "$INSTALL_DIR/RTT"
-                chmod +x "$INSTALL_DIR/RTT"
-                echo -e "${yellow}Restored previous working RTT binary.${rest}"
-            fi
-            rc=1
-        fi
-        restart_previous_rtt_services
-        rm -rf "$tmp_dir"
-        return $rc
     fi
+
+    mkdir -p "$tmp_dir/extract"
+    if ! unzip -o -j "$zip_path" -d "$tmp_dir/extract" >/dev/null 2>&1; then
+        echo -e "${red}Failed to extract RTT archive.${rest}"
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+
+    bin_path="$tmp_dir/extract/RTT"
+    if [ ! -s "$bin_path" ]; then
+        echo -e "${red}RTT binary missing or empty inside downloaded archive.${rest}"
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+
+    magic=$(head -c 4 "$bin_path" 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n')
+    if [ "$magic" != "7f454c46" ]; then
+        echo -e "${red}Extracted RTT file is not a valid Linux ELF binary.${rest}"
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+
+    chmod 755 "$bin_path"
+    stop_all_rtt_services
+    if [ -s "$INSTALL_DIR/RTT" ]; then
+        cp -p "$INSTALL_DIR/RTT" "$INSTALL_DIR/RTT.bak" 2>/dev/null && had_bak=1
+    fi
+    if mv -f "$bin_path" "$INSTALL_DIR/RTT"; then
+        chmod 755 "$INSTALL_DIR/RTT"
+        rm -f "$INSTALL_DIR/RTT.bak"
+    else
+        echo -e "${red}Failed to install new RTT binary into $INSTALL_DIR.${rest}"
+        if [ "$had_bak" -eq 1 ] && [ -s "$INSTALL_DIR/RTT.bak" ]; then
+            mv -f "$INSTALL_DIR/RTT.bak" "$INSTALL_DIR/RTT"
+            chmod 755 "$INSTALL_DIR/RTT"
+            echo -e "${yellow}Restored previous working RTT binary.${rest}"
+        fi
+        rc=1
+    fi
+    restart_previous_rtt_services
+    rm -rf "$tmp_dir"
+    return $rc
 }
 
 install_selected_version() {
@@ -2397,25 +2405,18 @@ uninstall() {
 # ------------------------------------------------------------------- update
 update_services() {
     root_access
-    local installed latest
+    check_dependencies
+    local installed
     installed=$(rtt_version)
-    latest=$(curl -fsSL --max-time 20 "$RTT_LATEST_API" \
-        | grep -o '"tag_name": *"[^"]*"' | head -n1 | cut -d'"' -f4 | sed 's/^[Vv]//')
-
-    if [ -z "$latest" ] || ! [[ "$latest" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
-        echo -e "${red}Could not fetch a valid latest version from GitHub API.${rest}"
-        return 1
+    echo -e "${cyan}Configured RTT binary source: custom v${RTT_BINARY_VERSION} ($(uname -m))${rest}"
+    if [ -n "$installed" ] && [ "$installed" == "$RTT_BINARY_VERSION" ]; then
+        confirm "Version $installed is already installed. Re-download and reinstall the custom v${RTT_BINARY_VERSION} binary?" || return 0
     fi
-
-    if version_gt "$latest" "${installed:-0}"; then
-        echo "Updating from ${installed:-unknown} to $latest..."
-        if install_rtt; then
-            echo -e "${green}Updated to $latest and restarted active service(s).${rest}"
-        else
-            echo -e "${red}Update failed - the previous binary (if any) is still in use.${rest}"
-        fi
+    if install_rtt; then
+        echo -e "${green}RTT v${RTT_BINARY_VERSION} installed and active service(s) restarted.${rest}"
     else
-        echo "Already latest version (${installed:-unknown})."
+        echo -e "${red}Update failed - the previous binary (if any) is still in use.${rest}"
+        return 1
     fi
 }
 
@@ -2474,7 +2475,7 @@ main() {
     echo -e "${cyan}16) Change Tunnel password${rest}"
     echo -e "${cyan}17) Change IRAN IP (Kharej only - IPv4/IPv6)${rest}"
     echo -e "${cyan}18) Set --connection-age (anti-drop switch)${rest}"
-    echo -e "${purple}19) Update RTT binary to latest version${rest}"
+    echo -e "${purple}19) Update / Reinstall RTT binary (custom v${RTT_BINARY_VERSION})${rest}"
     echo -e "${purple}20) Install HAProxy (optional)${rest}"
     echo "0)  Exit"
     read -r -p "Please choose: " choice
